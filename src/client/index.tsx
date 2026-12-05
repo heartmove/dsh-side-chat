@@ -1968,16 +1968,24 @@ export function apply(ctx: Context): void {
    * whichever face this build exposes.
    */
   const pendingInteractionFor = (sessionId: string): SidePendingInteraction | undefined => {
-    if (ctx.uiSession.sessionStatus !== undefined) {
-      return ctx.uiSession.sessionStatus.getSnapshot().get(sessionId)?.pendingInteraction
+    // Read `pendingInteractions` FIRST. DSH 0.2.2-rc.3+ exposes it as a plain
+    // ui-session source, while `uiSession.sessionStatus` became a separate
+    // Cordis service there: merely touching `ctx.uiSession.sessionStatus`
+    // without injecting it throws `cannot get property
+    // "uiSession.sessionStatus" without inject`, which aborts the whole client
+    // plugin on 0.2.3-alpha.2 (no selection actions, panel, or settings page).
+    // Lines without `pendingInteractions` (0.2.1 – 0.2.2-rc.2) still carry the
+    // status table as an ordinary member.
+    if (ctx.uiSession.pendingInteractions !== undefined) {
+      return ctx.uiSession.pendingInteractions.getSnapshot().get(sessionId)
     }
-    return ctx.uiSession.pendingInteractions?.getSnapshot().get(sessionId)
+    return ctx.uiSession.sessionStatus?.getSnapshot().get(sessionId)?.pendingInteraction
   }
 
   /** Subscribe to pending-interaction changes on whichever face this DSH exposes. */
   const subscribePendingInteractions = (fn: () => void): (() => void) => {
-    if (ctx.uiSession.sessionStatus !== undefined) return ctx.uiSession.sessionStatus.subscribe(fn)
     if (ctx.uiSession.pendingInteractions !== undefined) return ctx.uiSession.pendingInteractions.subscribe(fn)
+    if (ctx.uiSession.sessionStatus !== undefined) return ctx.uiSession.sessionStatus.subscribe(fn)
     return () => {}
   }
 
