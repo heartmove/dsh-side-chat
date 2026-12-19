@@ -38,9 +38,16 @@ import type {
 } from './context-types.ts'
 import {
   activeTurnUserMessageIds,
+  analyzeParentSnapshot,
+  buildParentSyncBlock,
   createParentContextTool,
   PARENT_CONTEXT_TOOL_NAME,
   ParentEventCache,
+  parentSyncCandidates,
+  parentSyncContinuitySafe,
+  type ParentEvent,
+  type ParentSnapshotAnalysis,
+  type ParentSyncBlock,
 } from './parent-context/index.ts'
 import { SUBCHAT_PREFS_DEFAULTS, type SubchatPrefs } from './settings-shared.ts'
 import { DEFAULT_TRUST_PROTOCOL, isTrustedApiRequest, type ApiTrustProtocol } from './trust-fence.ts'
@@ -117,6 +124,23 @@ const recordSelection = (agent: SideAgent, selection: SideModelSelection | undef
   }
 }
 
+/** Host-authoritative parent access and incremental-sync state (memory only). */
+interface ParentSyncState {
+  lookupEnabled: boolean
+  syncEnabled: boolean
+  /** Changes on every access/cancel transition; stale async results fail closed. */
+  generation: number
+  /** Changes only when lookup itself closes/reopens or lookup is granted to a message. */
+  lookupGeneration: number
+  /** Changes on explicit access changes; per-message sync-off does not invalidate prepared blocks. */
+  syncGeneration: number
+  /** Highest raw parent event seq accounted for by a successful scan/baseline. */
+  scannedThroughSeq?: number
+  lastObservedRevision?: string
+  /** Establish a fresh boundary before any further automatic body injection. */
+  needsRebaseline: boolean
+}
+
 /** One live side chat the host owns. */
 interface SidechatRecord {
   childId: string
@@ -138,6 +162,19 @@ interface SidechatRecord {
    * other's permission. Cleared once the agent becomes idle again.
    */
   messagePermissions: Map<string, boolean>
+  /** Host-owned access state; browser payloads can disable but cannot grant sync. */
+  parentSync: ParentSyncState
+  /** Serializes sync preparation, delivery and cursor commit per side chat. */
+  syncTail?: Promise<void>
+  /** Aborts the current parent read when access closes, stop or dispose runs. */
+  syncAbort?: AbortController
+  /** Aborts authorized on-demand tool reads when parent access is explicitly closed. */
+  lookupAbort?: AbortController
+  /** True only while an in-flight sync build must be discarded by stop. */
+  syncCancelled?: boolean
+  /** Monotonic stop/dispose counter; queued turns capture it at admission. */
+  cancelEpoch: number
+  disposed?: boolean
 }
 
 /** Durable record list file (cleanup is a later feature; the list is the record). */
@@ -195,10 +232,13 @@ function decodeBase64(data: string): Uint8Array {
   return new Uint8Array(Buffer.from(data, 'base64'))
 }
 
+/** Internal control-flow marker: a queued sync turn was cancelled before delivery. */
+class SyncCancelledError extends Error {}
+
 /** A user-role message value `agent.followup` accepts (identity + content + source). */
-function userMessage(content: ContentBlock[]): { id: string; role: 'user'; content: ContentBlock[]; source: { kind: 'user' } } {
+function userMessage(content: ContentBlock[], id = randomUUID()): { id: string; role: 'user'; content: ContentBlock[]; source: { kind: 'user' } } {
   return {
-    id: randomUUID(),
+    id,
     role: 'user',
     content,
     source: { kind: 'user' },
@@ -280,6 +320,7 @@ function buildApi(
   sideChats: Map<string, SidechatRecord>,
   getSettings: () => SubchatSettingsFace | undefined,
   parentEventCache: ParentEventCache,
+  isDisposed: () => boolean,
 ) {
   /** Persist the current live records (best-effort; never blocks the API). */
   const persist = (): void => {
@@ -291,6 +332,13 @@ function buildApi(
     void writeRecords(records).catch((error: unknown) => {
       console.warn('[dsh-side-chat] record write failed:', error instanceof Error ? error.message : String(error))
     })
+  }
+
+  /** Narrow a payload value to a required boolean. */
+  const requireBoolean = (payload: unknown, key: string): boolean => {
+    const value = (payload as Record<string, unknown> | null)?.[key]
+    if (typeof value !== 'boolean') throw new SidechatError('bad-request', `missing or invalid "${key}"`)
+    return value
   }
 
   /** Narrow a payload value to a non-empty prompt content array. */
@@ -323,8 +371,8 @@ function buildApi(
     return parts
   }
 
-  /** Promote browser base64 images to durable references; append hidden guidance. */
-  const durableContent = async (parts: PromptContentPart[], lookupEnabled: boolean): Promise<ContentBlock[]> => {
+  /** Promote browser base64 images to durable references; append hidden guidance/reference blocks. */
+  const durableContent = async (parts: PromptContentPart[], lookupEnabled: boolean, extraBlocks: ContentBlock[] = []): Promise<ContentBlock[]> => {
     const limits = ctx.attachments.imageLimits
     const images = parts.filter((p) => p.type === 'image')
     if (images.length > limits.maxImagesPerMessage) {
@@ -348,6 +396,7 @@ function buildApi(
         }
       }
     }
+    blocks.push(...extraBlocks)
     blocks.push({ type: 'text', text: lookupEnabled ? LOOKUP_GUIDANCE : NO_LOOKUP_GUIDANCE })
     return blocks
   }
@@ -531,6 +580,7 @@ function buildApi(
     if (agent === undefined || record === undefined || record.handle.agent !== agent || record.parentSessionId !== expectedParentId) {
       throw new Error('parent session lookup is not available for this agent')
     }
+    if (!record.parentSync.lookupEnabled) throw new Error('parent session lookup is disabled for this turn')
     if (expectedParentId === '' || expectedParentId === childId) {
       throw new Error('parent conversation is unavailable')
     }
@@ -549,6 +599,27 @@ function buildApi(
     return record.parentSessionId
   }
 
+  const throwIfParentReadAborted = (signal?: AbortSignal): void => {
+    if (signal?.aborted === true) throw new Error('parent conversation read aborted')
+  }
+
+  /** Race a capability read against an abort signal without requiring newer APIs. */
+  const abortableRead = <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+    if (signal === undefined) return promise
+    if (signal.aborted) return Promise.reject(new Error('parent conversation read aborted'))
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => {
+        signal.removeEventListener('abort', onAbort)
+        reject(new Error('parent conversation read aborted'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  }
+
   /**
    * Cheap change token for a parent session without reading its event body.
    * Live sessions expose createdAt + current seq; persisted/cold sessions use
@@ -556,7 +627,8 @@ function buildApi(
    * no session activation). If neither is available, return undefined so the
    * reader falls back to a full sessionQuery.readSession.
    */
-  const parentRevisionForLookup = async (parentSessionId: string): Promise<string | undefined> => {
+  const parentRevisionForLookup = async (parentSessionId: string, signal?: AbortSignal): Promise<string | undefined> => {
+    throwIfParentReadAborted(signal)
     const session = ctx.agents.get(parentSessionId)?.session ?? ctx.sessions.get(parentSessionId)
     if (session !== undefined) {
       const seq = (session as { seq?: unknown }).seq
@@ -568,11 +640,13 @@ function buildApi(
     const persistence = ctx.get('sessionPersistence') as { stat?: (id: string) => Promise<{ revision?: unknown } | undefined> } | undefined
     if (typeof persistence?.stat === 'function') {
       try {
-        const observed = await persistence.stat(parentSessionId)
+        const observed = await abortableRead(persistence.stat(parentSessionId), signal)
+        throwIfParentReadAborted(signal)
         if (observed !== undefined && typeof observed.revision === 'string' && observed.revision !== '') {
           return `cold:${parentSessionId}:${observed.revision}`
         }
-      } catch {
+      } catch (error) {
+        if (signal?.aborted === true) throw error
         // Fall through to the full read; a failed stat must not block lookup.
       }
     }
@@ -580,13 +654,16 @@ function buildApi(
   }
 
   /** Read the verified parent through sessionQuery only (never wake or write it). */
-  const readParentForLookup = async (parentSessionId: string): Promise<{ events: readonly SideSessionEvent[]; inheritedEventCount?: number }> => {
+  const readParentForLookup = async (parentSessionId: string, signal?: AbortSignal): Promise<{ events: readonly SideSessionEvent[]; inheritedEventCount?: number }> => {
+    throwIfParentReadAborted(signal)
     let snapshot: { session?: { id?: unknown }; events?: unknown; inheritedEventCount?: unknown }
     try {
-      snapshot = await ctx.sessionQuery.readSession(parentSessionId) as { session?: { id?: unknown }; events?: unknown; inheritedEventCount?: unknown }
-    } catch {
+      snapshot = await abortableRead(ctx.sessionQuery.readSession(parentSessionId), signal) as { session?: { id?: unknown }; events?: unknown; inheritedEventCount?: unknown }
+    } catch (error) {
+      if (signal?.aborted === true) throw error
       throw new Error('parent conversation is unavailable')
     }
+    throwIfParentReadAborted(signal)
     if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.events)) {
       throw new Error('parent conversation is unavailable')
     }
@@ -599,35 +676,323 @@ function buildApi(
     }
   }
 
+  /** Serialize sync preparation, delivery and cursor commit per side chat. */
+  const serializeParentSync = <T>(record: SidechatRecord, task: () => Promise<T>): Promise<T> => {
+    const previous = record.syncTail ?? Promise.resolve()
+    const result = previous.then(task, task)
+    record.syncTail = result.then(() => {}, () => {})
+    return result
+  }
+
+  const parentSyncAccess = (record: SidechatRecord): { lookupEnabled: boolean; syncEnabled: boolean } => ({
+    lookupEnabled: record.parentSync.lookupEnabled,
+    syncEnabled: record.parentSync.syncEnabled,
+  })
+
+  const isParentSyncCurrent = (record: SidechatRecord, generation: number): boolean => {
+    return record.disposed !== true
+      && record.parentSync.generation === generation
+      && record.parentSync.lookupEnabled
+  }
+
+  const isParentLookupCurrent = (record: SidechatRecord, generation: number): boolean => {
+    return record.disposed !== true
+      && record.parentSync.lookupGeneration === generation
+      && record.parentSync.lookupEnabled
+  }
+
+  const isParentSyncCancelled = (record: SidechatRecord, cancelEpoch: number): boolean => {
+    return record.disposed === true || record.syncCancelled === true || record.cancelEpoch !== cancelEpoch
+  }
+
+  const abortParentSync = (record: SidechatRecord): void => {
+    record.syncAbort?.abort()
+  }
+
+  const abortLookupReads = (record: SidechatRecord, resetForFutureTurns: boolean): void => {
+    record.lookupAbort?.abort()
+    record.lookupAbort = resetForFutureTurns && record.parentSync.lookupEnabled ? new AbortController() : undefined
+  }
+
   /**
-   * Hand one prompt to a side chat: lift the archive, deliver, and let the
-   * agent's own idle boundary put the session back out of every list. `followup`
-   * opens the driver synchronously (the phase turns `running` before it
-   * returns), so observing `whenIdle` right after it can never miss the turn.
+   * One synchronous live-session observation supplies BOTH cursor and revision.
+   * Reading seq and revision across separate awaits could save an old cursor with
+   * a newer revision and permanently skip the message appended between them.
    */
-  const deliver = async (record: SidechatRecord, message: unknown): Promise<void> => {
+  const liveParentSyncPosition = (parentSessionId: string): { throughSeq: number; revision: string } | undefined => {
+    const session = ctx.agents.get(parentSessionId)?.session ?? ctx.sessions.get(parentSessionId)
+    const seq = (session as { seq?: unknown } | undefined)?.seq
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0) return undefined
+    const createdAt = (session as { header?: { createdAt?: unknown } }).header?.createdAt
+    return {
+      throughSeq: seq - 1,
+      revision: `live:${parentSessionId}:${typeof createdAt === 'number' ? createdAt : 'unknown'}:${seq}`,
+    }
+  }
+
+  const emptyParentSnapshotAnalysis = (throughSeq = -1): ParentSnapshotAnalysis => ({
+    throughSeq,
+    sequenceOk: true,
+    gaps: [],
+    duplicateSeqs: [],
+    shadowedUserSeqs: [],
+    unknownSurfaceSeqs: [],
+    invalid: false,
+  })
+
+  const commitParentSyncBaseline = (
+    record: SidechatRecord,
+    generation: number,
+    analysis: Pick<ParentSnapshotAnalysis, 'throughSeq'>,
+    revision: string | undefined,
+  ): boolean => {
+    if (!isParentSyncCurrent(record, generation)) return false
+    record.parentSync = {
+      ...record.parentSync,
+      scannedThroughSeq: analysis.throughSeq,
+      lastObservedRevision: revision,
+      needsRebaseline: false,
+    }
+    return true
+  }
+
+  /** Establish a fresh boundary without injecting any pre-enable history. */
+  const establishParentSyncBaseline = async (record: SidechatRecord, generation: number, signal?: AbortSignal): Promise<boolean> => {
+    if (!isParentSyncCurrent(record, generation)) return false
+    const live = liveParentSyncPosition(record.parentSessionId)
+    if (live !== undefined) {
+      return commitParentSyncBaseline(record, generation, { throughSeq: live.throughSeq }, live.revision)
+    }
+    try {
+      const before = await parentRevisionForLookup(record.parentSessionId, signal)
+      if (!isParentSyncCurrent(record, generation)) return false
+      const snapshot = await readParentForLookup(record.parentSessionId, signal)
+      if (!isParentSyncCurrent(record, generation)) return false
+      const after = await parentRevisionForLookup(record.parentSessionId, signal)
+      if (!isParentSyncCurrent(record, generation)) return false
+      const analysis = analyzeParentSnapshot(snapshot.events)
+      // A cold read is not atomic with its metadata revision. Only retain the
+      // revision when both observations match; otherwise force a later re-read.
+      return commitParentSyncBaseline(record, generation, analysis, before === after ? before : undefined)
+    } catch {
+      if (isParentSyncCurrent(record, generation)) record.parentSync.needsRebaseline = true
+      return false
+    }
+  }
+
+  interface LoadedParentSyncSnapshot {
+    events: readonly ParentEvent[]
+    analysis: ParentSnapshotAnalysis
+    revision?: string
+    unchanged?: boolean
+  }
+
+  /** Read or reuse one verified parent snapshot, aborting stale async results. */
+  const readParentSyncSnapshot = async (
+    record: SidechatRecord,
+    generation: number,
+    force = false,
+    signal?: AbortSignal,
+  ): Promise<LoadedParentSyncSnapshot | undefined> => {
+    if (!isParentSyncCurrent(record, generation)) return undefined
+    let revision: string | undefined
+    try {
+      revision = await parentRevisionForLookup(record.parentSessionId, signal)
+    } catch {
+      return undefined
+    }
+    if (!isParentSyncCurrent(record, generation)) return undefined
+    if (!force && revision !== undefined && revision === record.parentSync.lastObservedRevision) {
+      return { events: [], analysis: emptyParentSnapshotAnalysis(), revision, unchanged: true }
+    }
+    if (revision !== undefined) {
+      const hit = parentEventCache.getCachedSnapshot(record.parentSessionId, revision)
+      if (hit !== undefined) {
+        return isParentSyncCurrent(record, generation) ? { ...hit, revision } : undefined
+      }
+    }
+    let snapshot: { events: readonly SideSessionEvent[]; inheritedEventCount?: number }
+    try {
+      snapshot = await readParentForLookup(record.parentSessionId, signal)
+    } catch {
+      return undefined
+    }
+    if (!isParentSyncCurrent(record, generation)) return undefined
+    try {
+      const after = await parentRevisionForLookup(record.parentSessionId, signal)
+      if (after !== revision) return undefined
+    } catch {
+      return undefined
+    }
+    if (!isParentSyncCurrent(record, generation)) return undefined
+    const analysis = analyzeParentSnapshot(snapshot.events)
+    const events = parentEventCache.get(record.parentSessionId, snapshot, revision)
+    return { events, analysis, revision }
+  }
+
+  interface PreparedParentSync {
+    block?: ParentSyncBlock
+    commit?: () => void
+  }
+
+  /** Prepare one bounded hidden delta; cursor changes commit only after delivery. */
+  const prepareParentSync = async (record: SidechatRecord, generation: number, signal?: AbortSignal): Promise<PreparedParentSync> => {
+    const state = record.parentSync
+    const snapshot = await readParentSyncSnapshot(record, generation, state.needsRebaseline || state.scannedThroughSeq === undefined, signal)
+    if (snapshot === undefined || snapshot.unchanged === true || !isParentSyncCurrent(record, generation)) return {}
+    const cursor = state.scannedThroughSeq
+    if (cursor === undefined || state.needsRebaseline || !parentSyncContinuitySafe(snapshot.analysis, cursor)) {
+      return {
+        commit: () => { commitParentSyncBaseline(record, generation, snapshot.analysis, snapshot.revision) },
+      }
+    }
+    const candidates = parentSyncCandidates(snapshot.events, cursor)
+    const block = buildParentSyncBlock(candidates)
+    const commit = (): void => {
+      if (!isParentSyncCurrent(record, generation)) return
+      record.parentSync = {
+        ...record.parentSync,
+        scannedThroughSeq: snapshot.analysis.throughSeq,
+        lastObservedRevision: snapshot.revision,
+        needsRebaseline: false,
+      }
+    }
+    if (block === undefined) return candidates.length === 0 ? { commit } : {}
+    return { block, commit }
+  }
+
+  /** A lookup-off message disables future auto-sync but keeps per-message tool grants isolated. */
+  const disableParentSyncForMessage = (record: SidechatRecord): void => {
+    record.parentSync = {
+      ...record.parentSync,
+      syncEnabled: false,
+    }
+  }
+
+  /** Explicit access change from the UI; closes revoke active and queued tool grants. */
+  const setParentAccess = async (payload: unknown): Promise<{ lookupEnabled: boolean; syncEnabled: boolean }> => {
+    const childId = requireString(payload, 'childId')
+    const lookupEnabled = requireBoolean(payload, 'lookupEnabled')
+    const syncEnabled = requireBoolean(payload, 'syncEnabled')
+    if (!lookupEnabled && syncEnabled) throw new SidechatError('bad-request', 'parent sync requires lookup access')
+    childOf(childId)
+    const record = sideChats.get(childId)
+    if (record === undefined) throw new SidechatError('child-unavailable', `side chat "${childId}" is not live`, 409)
+    const previous = record.parentSync
+    if (!lookupEnabled) {
+      record.parentSync = {
+        ...previous,
+        lookupEnabled: false,
+        syncEnabled: false,
+        generation: previous.generation + 1,
+        lookupGeneration: previous.lookupGeneration + 1,
+        syncGeneration: previous.syncGeneration + 1,
+        needsRebaseline: true,
+      }
+      for (const messageId of record.messagePermissions.keys()) record.messagePermissions.set(messageId, false)
+      abortParentSync(record)
+      abortLookupReads(record, false)
+      return parentSyncAccess(record)
+    }
+    if (!previous.lookupEnabled) record.lookupAbort = new AbortController()
+    if (syncEnabled && !previous.syncEnabled) {
+      const generation = previous.generation + 1
+      record.parentSync = {
+        ...previous,
+        lookupEnabled: true,
+        syncEnabled: true,
+        generation,
+        lookupGeneration: previous.lookupGeneration + (previous.lookupEnabled ? 0 : 1),
+        syncGeneration: previous.syncGeneration + 1,
+        needsRebaseline: true,
+      }
+      abortParentSync(record)
+      const live = liveParentSyncPosition(record.parentSessionId)
+      if (live !== undefined) {
+        commitParentSyncBaseline(record, generation, { throughSeq: live.throughSeq }, live.revision)
+      } else {
+        await serializeParentSync(record, async () => {
+          const controller = new AbortController()
+          record.syncAbort = controller
+          try {
+            await establishParentSyncBaseline(record, generation, controller.signal)
+          } finally {
+            if (record.syncAbort === controller) record.syncAbort = undefined
+          }
+        })
+      }
+      return parentSyncAccess(record)
+    }
+    const changed = previous.lookupEnabled !== lookupEnabled || previous.syncEnabled !== syncEnabled
+    record.parentSync = {
+      ...previous,
+      lookupEnabled,
+      syncEnabled,
+      generation: previous.generation + (changed ? 1 : 0),
+      lookupGeneration: previous.lookupGeneration + (previous.lookupEnabled ? 0 : 1),
+      syncGeneration: previous.syncGeneration + (changed ? 1 : 0),
+      needsRebaseline: changed ? true : previous.needsRebaseline,
+    }
+    if (changed) abortParentSync(record)
+    return parentSyncAccess(record)
+  }
+
+  /** Hand one prompt to a side chat; stale sync content can fall back to the original question. */
+  const deliver = async (
+    record: SidechatRecord,
+    message: unknown,
+    options?: {
+      fallback?: unknown
+      lookupFallback?: unknown
+      isCurrent?: () => boolean
+      isCancelled?: () => boolean
+      isLookupCurrent?: () => boolean
+      onFallback?: (lookupCurrent: boolean) => void
+      signal?: AbortSignal
+    },
+  ): Promise<boolean> => {
     record.pendingTurns += 1
+    let deliveredPrimary = false
     try {
       await unarchiveChild(record.childId)
-      record.handle.agent.followup(message)
+      if (record.disposed === true || record.syncCancelled === true || options?.isCancelled?.() === true) {
+        throw new SyncCancelledError()
+      }
+      const usePrimary = options?.isCurrent?.() ?? true
+      if (usePrimary) {
+        record.handle.agent.followup(message)
+      } else {
+        const lookupCurrent = options?.isLookupCurrent?.() === true
+        const selected = lookupCurrent ? options?.lookupFallback : options?.fallback
+        if (selected === undefined) throw new SyncCancelledError()
+        options?.onFallback?.(lookupCurrent)
+        record.handle.agent.followup(selected)
+      }
+      deliveredPrimary = usePrimary
     } catch (error) {
       // Balance the count: the delivery never opened a turn.
       settleTurn(record)
       throw error
     }
     void record.handle.agent.whenIdle().then(() => { settleTurn(record) }, () => { settleTurn(record) })
+    return deliveredPrimary
   }
 
   /** Create one side chat: inherit, record, deliver the first prompt (hidden while idle). */
-  const start = async (payload: unknown): Promise<{ childId: string; provider: string; model: string; reasoningEffort?: string }> => {
+  const start = async (payload: unknown): Promise<{ childId: string; provider: string; model: string; reasoningEffort?: string; lookupEnabled: boolean; syncEnabled: boolean }> => {
+    if (isDisposed()) throw new SidechatError('cancelled', 'plugin unloaded during side chat start', 409)
     const parentSessionId = requireString(payload, 'parentSessionId')
     const content = requireContent(payload)
     const lookupEnabled = optionalBoolean(payload, 'lookupEnabled')
+    // A start payload may opt into sync for the NEW chat, but lookup-off always
+    // wins and no pre-creation parent history is ever injected.
+    const syncEnabled = lookupEnabled && optionalBoolean(payload, 'syncEnabled')
     const parent = parentOf(parentSessionId)
     // Validate and durably store the prompt's images BEFORE the side chat
     // exists: a rejected image must not leave a live, empty side chat (and a
     // persisted record) behind for a request that never ran.
     const blocks = await durableContent(content, lookupEnabled)
+    if (isDisposed()) throw new SidechatError('cancelled', 'plugin unloaded during side chat start', 409)
 
     const record = payload as { provider?: unknown; model?: unknown; reasoningEffort?: unknown; preset?: unknown }
     const inherited = parentRoute(parent)
@@ -682,6 +1047,7 @@ function buildApi(
               readParent: readParentForLookup,
               parentRevision: parentRevisionForLookup,
               cache: parentEventCache,
+              accessSignal: () => sideChats.get(childId)?.lookupAbort?.signal,
             }))
           }
         } catch (error) {
@@ -722,6 +1088,11 @@ function buildApi(
       },
     })
 
+    if (isDisposed()) {
+      try { await handle.dispose() } catch { /* best-effort teardown */ }
+      throw new SidechatError('cancelled', 'plugin unloaded during side chat start', 409)
+    }
+
     // Record the inherited/selected route before the first step prepares, so
     // 0.2.2+ runs the side chat on it instead of the options-only fallback.
     recordSelection(handle.agent, selection.current)
@@ -747,14 +1118,70 @@ function buildApi(
       createdAt: Date.now(),
       pendingTurns: 0,
       messagePermissions: new Map(),
+      cancelEpoch: 0,
+      lookupAbort: lookupEnabled ? new AbortController() : undefined,
+      parentSync: {
+        lookupEnabled,
+        syncEnabled,
+        generation: 0,
+        lookupGeneration: 0,
+        syncGeneration: 0,
+        needsRebaseline: syncEnabled,
+      },
     }
     sideChats.set(childId, child)
     persist()
-
-    const message = userMessage(blocks)
-    rememberPermission(child, message.id, lookupEnabled)
-    await deliver(child, message)
-    return { childId, provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+    const cancelEpoch = child.cancelEpoch
+    try {
+      if (syncEnabled) {
+        const live = liveParentSyncPosition(parentSessionId)
+        if (live !== undefined) {
+          commitParentSyncBaseline(child, 0, { throughSeq: live.throughSeq }, live.revision)
+        } else {
+          await serializeParentSync(child, async () => {
+            const controller = new AbortController()
+            child.syncAbort = controller
+            try {
+              await establishParentSyncBaseline(child, 0, controller.signal)
+            } finally {
+              if (child.syncAbort === controller) child.syncAbort = undefined
+            }
+          })
+        }
+      }
+      if (isParentSyncCancelled(child, cancelEpoch)) throw new SyncCancelledError()
+      const lookupGeneration = child.parentSync.lookupGeneration
+      const deliveryLookup = lookupEnabled && isParentLookupCurrent(child, lookupGeneration)
+      const messageId = randomUUID()
+      const message = userMessage(deliveryLookup ? blocks : [...blocks.slice(0, -1), { type: 'text', text: NO_LOOKUP_GUIDANCE }], messageId)
+      const fallback = userMessage([...blocks.slice(0, -1), { type: 'text', text: NO_LOOKUP_GUIDANCE }], messageId)
+      rememberPermission(child, messageId, deliveryLookup)
+      await deliver(child, message, {
+        fallback,
+        isCurrent: () => child.cancelEpoch === cancelEpoch && isParentLookupCurrent(child, lookupGeneration),
+        isCancelled: () => isParentSyncCancelled(child, cancelEpoch),
+        onFallback: (lookupCurrent) => { child.messagePermissions.set(messageId, lookupCurrent) },
+      })
+    } catch (error) {
+      if (isParentSyncCancelled(child, cancelEpoch) || error instanceof SyncCancelledError) {
+        child.disposed = true
+        child.cancelEpoch += 1
+        abortParentSync(child)
+        abortLookupReads(child, false)
+        sideChats.delete(childId)
+        try { await child.handle.dispose() } catch { /* best-effort teardown */ }
+        persist()
+        throw new SidechatError('cancelled', 'side chat start was cancelled', 409)
+      }
+      throw error
+    }
+    return {
+      childId,
+      provider,
+      model,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...parentSyncAccess(child),
+    }
   }
 
   /** Deliver one later message to an existing side chat. */
@@ -764,24 +1191,84 @@ function buildApi(
     const lookupEnabled = optionalBoolean(payload, 'lookupEnabled')
     const child = childOf(childId)
     const record = sideChats.get(childId)
-    const message = userMessage(await durableContent(content, lookupEnabled))
     if (record === undefined) {
       // A child adopted from the live agent registry (record lost) still needs
-      // its archive lifted before a turn it did not create itself.
+      // its archive lifted before a turn it did not create itself. No record
+      // means no Host sync state and no automatic parent body injection.
+      const message = userMessage(await durableContent(content, lookupEnabled))
       await unarchiveChild(childId)
       child.followup(message)
       void child.whenIdle().then(() => { void archiveChild(childId) }, () => { void archiveChild(childId) })
       return { accepted: true }
     }
-    rememberPermission(record, message.id, lookupEnabled)
-    await deliver(record, message)
-    return { accepted: true }
+
+    if (!lookupEnabled) disableParentSyncForMessage(record)
+    else if (!record.parentSync.lookupEnabled) {
+      record.parentSync = { ...record.parentSync, lookupEnabled: true, generation: record.parentSync.generation + 1, lookupGeneration: record.parentSync.lookupGeneration + 1 }
+      record.lookupAbort = new AbortController()
+    }
+    const generation = record.parentSync.generation
+    const lookupGeneration = record.parentSync.lookupGeneration
+    const syncGeneration = record.parentSync.syncGeneration
+    const cancelEpoch = record.cancelEpoch
+    const admittedLookup = lookupEnabled && record.parentSync.lookupEnabled
+    const admittedSync = admittedLookup && record.parentSync.syncEnabled
+
+    return serializeParentSync(record, async (): Promise<{ accepted: true }> => {
+      if (isParentSyncCancelled(record, cancelEpoch)) return { accepted: true }
+      const controller = new AbortController()
+      record.syncAbort = controller
+      record.syncCancelled = false
+      try {
+        const effectiveLookup = admittedLookup && isParentLookupCurrent(record, lookupGeneration)
+        const prepared = effectiveLookup && admittedSync && isParentSyncCurrent(record, generation)
+          ? await prepareParentSync(record, generation, controller.signal)
+          : {}
+        if (isParentSyncCancelled(record, cancelEpoch)) return { accepted: true }
+        const current = isParentSyncCurrent(record, generation)
+        const guidanceLookup = effectiveLookup
+        const extraBlocks: ContentBlock[] = prepared.block === undefined ? [] : [{ type: 'text', text: prepared.block.text }]
+        const blocks = await durableContent(content, guidanceLookup, extraBlocks)
+        const deliveryLookup = guidanceLookup && isParentLookupCurrent(record, lookupGeneration)
+        // 撤销可能发生在附件持久化或解除归档的等待窗口内；fallback 必须从
+        // 同一份持久化内容中移除所有同步块，而不能只替换最后一条指导块。
+        const baseFallback = blocks.filter((block) => !extraBlocks.includes(block))
+        const noLookupBlocks = [...baseFallback]
+        noLookupBlocks[noLookupBlocks.length - 1] = { type: 'text', text: NO_LOOKUP_GUIDANCE }
+        const lookupBlocks = [...baseFallback]
+        lookupBlocks[lookupBlocks.length - 1] = { type: 'text', text: LOOKUP_GUIDANCE }
+        const messageId = randomUUID()
+        const message = userMessage(blocks, messageId)
+        const fallback = userMessage(noLookupBlocks, messageId)
+        const lookupFallback = userMessage(lookupBlocks, messageId)
+        rememberPermission(record, messageId, deliveryLookup)
+        const deliveredPrimary = await deliver(record, message, {
+          fallback,
+          lookupFallback,
+          signal: controller.signal,
+          isCurrent: () => record.cancelEpoch === cancelEpoch
+            && isParentLookupCurrent(record, lookupGeneration)
+            && (prepared.block === undefined || record.parentSync.syncGeneration === syncGeneration),
+          isCancelled: () => isParentSyncCancelled(record, cancelEpoch),
+          isLookupCurrent: () => isParentLookupCurrent(record, lookupGeneration),
+          onFallback: (lookupCurrent) => { record.messagePermissions.set(messageId, lookupCurrent) },
+        })
+        if (deliveredPrimary && current && isParentSyncCurrent(record, generation)) prepared.commit?.()
+        return { accepted: true }
+      } catch (error) {
+        if (error instanceof SyncCancelledError) return { accepted: true }
+        throw error
+      } finally {
+        if (record.syncAbort === controller) record.syncAbort = undefined
+        record.syncCancelled = false
+      }
+    })
   }
 
   /** List the side chats launched by one parent conversation. */
-  const list = async (payload: unknown): Promise<{ items: Array<{ childId: string; running: boolean; runningSince?: number }> }> => {
+  const list = async (payload: unknown): Promise<{ items: Array<{ childId: string; running: boolean; runningSince?: number; lookupEnabled: boolean; syncEnabled: boolean }> }> => {
     const parentSessionId = requireString(payload, 'parentSessionId')
-    const items: Array<{ childId: string; running: boolean; runningSince?: number }> = []
+    const items: Array<{ childId: string; running: boolean; runningSince?: number; lookupEnabled: boolean; syncEnabled: boolean }> = []
     for (const record of sideChats.values()) {
       if (record.parentSessionId !== parentSessionId) continue
       const agent = record.handle.agent
@@ -801,6 +1288,7 @@ function buildApi(
       items.push({
         childId: record.childId,
         running,
+        ...parentSyncAccess(record),
         ...(runningSince !== undefined ? { runningSince } : {}),
       })
     }
@@ -811,6 +1299,13 @@ function buildApi(
   const stop = (payload: unknown): { accepted: true } => {
     const childId = requireString(payload, 'childId')
     const child = childOf(childId)
+    const record = sideChats.get(childId)
+    if (record !== undefined) {
+      record.cancelEpoch += 1
+      if (record.syncAbort !== undefined) record.syncCancelled = true
+      abortParentSync(record)
+      abortLookupReads(record, true)
+    }
     child.cancel({ kind: 'user' })
     return { accepted: true }
   }
@@ -894,6 +1389,12 @@ function buildApi(
     const childId = requireString(payload, 'childId')
     const record = sideChats.get(childId)
     if (record !== undefined) {
+      record.disposed = true
+      record.cancelEpoch += 1
+      record.parentSync.generation += 1
+      record.parentSync.lookupGeneration += 1
+      abortParentSync(record)
+      abortLookupReads(record, false)
       sideChats.delete(childId)
       try {
         await record.handle.dispose()
@@ -1062,6 +1563,7 @@ function buildApi(
   return {
     'sidechat.start': start,
     'sidechat.followup': followup,
+    'sidechat.setParentAccess': setParentAccess,
     'sidechat.list': list,
     'sidechat.history': history,
     'sidechat.stop': stop,
@@ -1215,6 +1717,7 @@ export function apply(ctx: Context): void {
   const sideChats = new Map<string, SidechatRecord>()
   const parentEventCache = new ParentEventCache(16)
   let settingsFace: SubchatSettingsFace | undefined
+  let disposed = false
 
   // Settings namespaces are Loader entry ids, including user-renamed rows: the
   // id is read off the owning fiber (see `settingsNamespaceOf`).
@@ -1238,14 +1741,23 @@ export function apply(ctx: Context): void {
     sctx.effect(() => () => { settingsFace = undefined })
   })
 
-  const api = buildApi(ctx, sideChats, () => settingsFace, parentEventCache)
+  const api = buildApi(ctx, sideChats, () => settingsFace, parentEventCache, () => disposed)
 
   // Tear every live side chat down with the plugin fiber, and put back the
   // archive of any chat that was mid-turn (a live turn is lifted from the
   // archive for its duration, so an unload would otherwise leave it visible).
   ctx.effect(() => {
     return () => {
+      disposed = true
       const records = [...sideChats.values()]
+      for (const record of records) {
+        record.disposed = true
+        record.cancelEpoch += 1
+        record.parentSync.generation += 1
+        record.syncAbort?.abort()
+        record.lookupAbort?.abort()
+        record.lookupAbort = undefined
+      }
       sideChats.clear()
       parentEventCache.clear()
       void (async () => {

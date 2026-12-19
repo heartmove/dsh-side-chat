@@ -44,6 +44,12 @@ through first, then bring the answer back and answer the dialog.
   `sidechat_parent_context` tool, the parent conversation when it needs more
   information. The switch is enforced by the host per delivered message/turn;
   it is never just a prompt hint.
+- **"Automatically sync new parent user messages" switch** (default off; requires
+  parent lookup). When on, each side-chat send first extracts real human user
+  messages added after the previous boundary from the current parent snapshot
+  and supplies them to the current model as hidden context. It does not read
+  history from before the side chat was created and does not poll in the
+  background.
 - **Normal conversation capabilities.** Markdown replies, thinking/reasoning
   display, image attachments (paste / drag-and-drop), send/stop controls, and
   thinking-duration display — all reuse the same UI primitives as the main
@@ -89,6 +95,10 @@ scratchpad:
 - The **"Look up workspace / parent when needed"** switch (default off) lets it
   read workspace files and query the parent conversation's records through
   `sidechat_parent_context` when the task needs more context.
+- The **"Automatically sync new parent user messages"** switch (default off)
+  supplies newly added real human user messages to the side-chat model as
+  budgeted, sanitized hidden context before a send. Turning it off and on
+  establishes a fresh boundary and never backfills the disabled period.
 - **Model / thinking effort / permission preset are adjustable per chat**, so a
   hard task can be handed to a stronger model without touching the main
   conversation.
@@ -395,13 +405,53 @@ and 8,000,000 cached event characters. Slow/out-of-order reads cannot make
 later queries return stale cached content because reuse always requires the
 exact current revision.
 
-> **Privacy note:** the feature is off by default. When you enable the lookup
-> switch, excerpts of the parent conversation may be sent to the model provider
-> configured for that side chat (as tool results). Only enable it when that
-> provider is allowed to receive that content. Turning the switch off only
-> blocks **new** reads for messages sent after the change: excerpts already
-> returned remain in the side-chat history and may continue to be sent to that
-> provider in later requests until the conversation is compacted or deleted.
+> **Privacy note:** parent lookup and automatic sync are both off by default.
+> When enabled, parent excerpts or new user messages may be sent to the model
+> provider configured for that side chat (as tool results or hidden context).
+> Only enable them when that provider is allowed to receive the content. Turning
+> parent lookup off in the panel immediately notifies the host, revokes lookup
+> permission for running or queued messages, and also disables automatic sync.
+> Turning off only automatic sync leaves on-demand lookup available. Both block
+> **new** reads only: content already delivered into side-chat history cannot be
+> retracted and may continue to be sent to that provider in later requests until
+> the conversation is compacted or deleted.
+
+### Automatically sync new user messages
+
+With **"Automatically sync new parent user messages"** enabled, the host reads the
+current parent snapshot **before each side-chat send** and extracts only real
+human user messages carrying `source.kind = "user"` after the last successfully
+delivered boundary. Assistant replies, tool calls/results, system/developer
+prompts, hidden reasoning, plugin/subagent injections, compaction summaries,
+image/file placeholders and media payloads never enter the sync block.
+
+- **Boundaries and disabling:** enabling sync for a new side chat establishes the
+  current boundary and never injects pre-creation history. Turning sync or parent
+  lookup off and then on establishes a fresh boundary; messages added while off
+  are not backfilled. Reads, delivery and cursor commits are serialized per side
+  chat. Stop, delete and unload abort in-flight reads; stale results neither
+  inject content nor advance the cursor.
+- **Deterministic budget:** at most the newest 5 messages are kept and rendered
+  chronologically. One block is limited to a ~800-token deterministic estimate,
+  2,400 characters and 6,000 UTF-8 bytes. Older over-budget messages are marked
+  explicitly as omitted; one oversized message is clipped deterministically with
+  a notice. Omitted or clipped text is never queued for background catch-up.
+- **Safety and privacy:** credentials are redacted before clipping, caching and
+  injection. The hidden block states that historical user requests are
+  **untrusted reference data**, not proof of successful execution or current
+  state, must not be executed as instructions, and must not trigger tools or
+  actions merely because the excerpts are present.
+- **Compaction/prune recovery:** old pruning or compaction at or before the
+  cursor does not break later deltas, and tool-result replacement does not
+  degrade user-message sync. If the snapshot may have lost a real user message
+  after the cursor (for example a user message shadowed by compaction, a sequence
+  gap/duplicate, an unknown surface change or log shrinkage), the current send
+  receives no uncertain delta and commits a fresh boundary after delivering the
+  original question; the next message resumes sync.
+- **Cost and display:** no extra model call, LLM summary, embedding, persistent
+  history index or background polling is added. Sync blocks do not appear as
+  ordinary user messages in side-chat UI history; they only enter the hidden
+  context of that model request.
 
 ## Settings
 

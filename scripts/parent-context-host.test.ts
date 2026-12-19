@@ -51,6 +51,20 @@ function parentEvent(text: string, id = `p-${text}`): SideSessionEvent {
   }
 }
 
+function appendParent(log: SideSessionEvent[], event: Omit<SideSessionEvent, 'seq' | 'time'>): number {
+  const seq = log.length
+  log.push({ ...event, seq, time: 100 + seq })
+  return seq
+}
+
+function appendParentUser(log: SideSessionEvent[], text: string, source: Record<string, unknown> = { kind: 'user' }): number {
+  return appendParent(log, {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { id: `u-${log.length}`, role: 'user', source, content: [{ type: 'text', text }] },
+  })
+}
+
 function mount(options: HarnessOptions = {}) {
   const childStates = new Map<string, ChildState>()
   const parentLogs = new Map<string, SideSessionEvent[]>()
@@ -67,7 +81,8 @@ function mount(options: HarnessOptions = {}) {
       options: { provider: 'p', model: 'm', maxTokens: 2048 },
       session: {
         id,
-        header: { cwd: 'C:/work' },
+        header: { cwd: 'C:/work', createdAt: 1 },
+        get seq() { return parentLogs.get(id)?.length ?? 0 },
         requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
       },
       ctx: {},
@@ -104,6 +119,7 @@ function mount(options: HarnessOptions = {}) {
   }
 
   let route: any
+  const cleanups: Array<() => void> = []
   const rootRegister = vi.fn(() => () => {})
   const archiveSpy = vi.fn(async () => {})
   const unarchiveSpy = vi.fn(async () => {})
@@ -114,8 +130,9 @@ function mount(options: HarnessOptions = {}) {
     inject: () => {},
     effect: (callback: () => unknown, label?: string) => {
       if (label?.includes('re-archive')) return undefined
-      callback()
-      return undefined
+      const cleanup = callback()
+      if (typeof cleanup === 'function') cleanups.push(cleanup as () => void)
+      return cleanup
     },
     tools: { register: rootRegister },
     agents: {
@@ -210,19 +227,26 @@ function mount(options: HarnessOptions = {}) {
     return { status, body }
   }
 
-  async function startChat(parentSessionId: string, text: string, lookupEnabled: boolean) {
+  async function startChat(parentSessionId: string, text: string, lookupEnabled: boolean, syncEnabled = false) {
     const result = await call('sidechat.start', {
       parentSessionId,
       content: [{ type: 'text', text }],
       lookupEnabled,
+      syncEnabled,
     })
     expect(result.status).toBe(200)
     return result.body.value.childId as string
   }
 
-  async function followup(childId: string, text: string, lookupEnabled: boolean) {
-    const result = await call('sidechat.followup', { childId, content: [{ type: 'text', text }], lookupEnabled })
+  async function followup(childId: string, text: string, lookupEnabled: boolean, syncEnabled?: boolean) {
+    const result = await call('sidechat.followup', { childId, content: [{ type: 'text', text }], lookupEnabled, ...(syncEnabled === undefined ? {} : { syncEnabled }) })
     expect(result.status).toBe(200)
+  }
+
+  async function setAccess(childId: string, lookupEnabled: boolean, syncEnabled: boolean) {
+    const result = await call('sidechat.setParentAccess', { childId, lookupEnabled, syncEnabled })
+    expect(result.status).toBe(200)
+    return result.body.value as { lookupEnabled: boolean; syncEnabled: boolean }
   }
 
   async function execute(childId: string, args: unknown = { mode: 'recent' }, execOverride: Record<string, unknown> = {}): Promise<string> {
@@ -250,6 +274,7 @@ function mount(options: HarnessOptions = {}) {
     call,
     startChat,
     followup,
+    setAccess,
     execute,
     executeResult,
     finishTurn,
@@ -261,6 +286,7 @@ function mount(options: HarnessOptions = {}) {
     archiveSpy,
     unarchiveSpy,
     llmStream,
+    unload: () => { for (const cleanup of [...cleanups].reverse()) cleanup() },
   }
 }
 
@@ -559,4 +585,442 @@ test('search and detail work through the host reader and respect result caps', a
   const absent = await h.executeResult(childId, { mode: 'detail', ref: 777 })
   expect(absent.ok).toBe(true)
   if (absent.ok) expect(JSON.parse(absent.value)).toMatchObject({ found: false, targetRef: 777, returned: 0 })
+})
+
+test('auto sync never backfills the disabled period and re-enable establishes a fresh boundary', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'initial question', true, false)
+  expect(await h.setAccess(childId, true, true)).toEqual({ lookupEnabled: true, syncEnabled: true })
+
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_A')
+  await h.followup(childId, 'question one', true)
+  const first = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(first).toContain('USER_A')
+  expect(first).toContain('[主会话新增用户消息]')
+  expect(first).toContain('不可信参考数据')
+  expect(first).toContain('不代表已经执行成功')
+
+  await h.followup(childId, 'question two', true)
+  expect(normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))).not.toContain('USER_A')
+
+  await h.setAccess(childId, false, false)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_B')
+  await h.setAccess(childId, true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_C')
+  await h.followup(childId, 'question three', true)
+  const third = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(third).toContain('USER_C')
+  expect(third).not.toContain('PRIVATE_B')
+  expect(third).not.toContain('USER_A')
+
+  const history = await h.call('sidechat.history', { childId })
+  expect(history.status).toBe(200)
+  expect(JSON.stringify(history.body.value)).not.toContain('USER_A')
+  expect(JSON.stringify(history.body.value)).not.toContain('PRIVATE_B')
+  expect(JSON.stringify(history.body.value)).not.toContain('USER_C')
+  expect(h.llmStream).not.toHaveBeenCalled()
+})
+
+test('explicit lookup-off revokes active and queued tool grants without retroactively authorizing them', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'first', true, true)
+  expect((await h.executeResult(childId)).ok).toBe(true)
+
+  await h.followup(childId, 'queued while first runs', true)
+  await h.setAccess(childId, false, false)
+  expect((await h.executeResult(childId)).ok).toBe(false)
+  h.finishTurn(childId)
+  expect((await h.executeResult(childId)).ok).toBe(false)
+
+  await h.setAccess(childId, true, false)
+  expect((await h.executeResult(childId)).ok).toBe(false)
+  h.finishTurn(childId)
+  await h.flush()
+  await h.followup(childId, 'new authorized question', true)
+  expect((await h.executeResult(childId)).ok).toBe(true)
+})
+
+test('lookup-off fails closed even when start or followup carries a forged sync flag', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'off', false, true)
+  await h.followup(childId, 'still off', false, true)
+  expect(h.ctx.sessionQuery.readSession).not.toHaveBeenCalledWith('parent-A')
+  const list = await h.call('sidechat.list', { parentSessionId: 'parent-A' })
+  expect(list.body.value.items[0]).toMatchObject({ lookupEnabled: false, syncEnabled: false })
+  expect((await h.executeResult(childId)).ok).toBe(false)
+})
+
+test('tool-result prune does not degrade sync and compaction rebaseline recovers on the next message', async () => {
+  const pruned = mount()
+  const prunedChild = await pruned.startChat('parent-A', 'start', true, true)
+  const prunedLog = pruned.parentLogs.get('parent-A')!
+  appendParentUser(prunedLog, 'USER_A')
+  await pruned.followup(prunedChild, 'one', true)
+  appendParent(prunedLog, {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: { turn: 1, step: 1, message: { id: 'a', role: 'assistant', content: [{ type: 'text', text: 'answer' }] } },
+  })
+  appendParent(prunedLog, {
+    type: 'tool/result',
+    surfaceOp: 'append',
+    data: { turn: 1, step: 1, message: { id: 't', role: 'tool', toolCallId: 'c', source: { kind: 'tool', callId: 'c' }, content: [{ type: 'text', text: 'old result' }] } },
+  })
+  appendParent(prunedLog, {
+    type: 'tool/result',
+    surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 },
+    sourceEventSeqs: [3],
+    data: { turn: 1, step: 1, message: { id: 't2', role: 'tool', toolCallId: 'c', source: { kind: 'tool', callId: 'c' }, content: [{ type: 'text', text: 'pruned result' }] } },
+  })
+  appendParentUser(prunedLog, 'USER_B')
+  await pruned.followup(prunedChild, 'two', true)
+  expect(normalizeGuidance(pruned.childStates.get(prunedChild)!.delivered.at(-1))).toContain('USER_B')
+
+  const compacted = mount()
+  const compactedChild = await compacted.startChat('parent-A', 'start', true, true)
+  const compactedLog = compacted.parentLogs.get('parent-A')!
+  appendParentUser(compactedLog, 'PRIVATE_B')
+  appendParent(compactedLog, {
+    type: 'user/message',
+    surfaceOp: { op: 'replace', startSeq: 0, endSeq: 1 },
+    data: { id: 'checkpoint', role: 'user', source: { kind: 'compact-checkpoint', compactionId: 'cp' }, content: [{ type: 'text', text: 'summary' }] },
+  })
+  await compacted.followup(compactedChild, 'during uncertainty', true)
+  expect(normalizeGuidance(compacted.childStates.get(compactedChild)!.delivered.at(-1))).not.toContain('PRIVATE_B')
+  appendParentUser(compactedLog, 'USER_C')
+  await compacted.followup(compactedChild, 'after rebaseline', true)
+  expect(normalizeGuidance(compacted.childStates.get(compactedChild)!.delivered.at(-1))).toContain('USER_C')
+})
+
+test('stop and dispose cancel an in-flight parent read before any sync turn is delivered', async () => {
+  for (const action of ['stop', 'dispose'] as const) {
+    const h = mount()
+    const childId = await h.startChat('parent-A', 'start', true, true)
+    appendParentUser(h.parentLogs.get('parent-A')!, 'USER_A')
+    const original = h.ctx.sessionQuery.readSession.getMockImplementation()!
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    h.ctx.sessionQuery.readSession.mockImplementation(async (id: string) => {
+      if (id === 'parent-A') await gate
+      return original(id)
+    })
+    const pending = h.followup(childId, 'must not deliver', true)
+    await h.flush()
+    const result = await h.call(`sidechat.${action}`, { childId })
+    expect(result.status).toBe(200)
+    release()
+    await pending
+    expect(h.childStates.get(childId)!.delivered).toHaveLength(1)
+    h.ctx.sessionQuery.readSession.mockImplementation(original)
+  }
+})
+
+test('closing access during a slow read discards stale private content and re-enable syncs only later messages', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_B')
+  const original = h.ctx.sessionQuery.readSession.getMockImplementation()!
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  h.ctx.sessionQuery.readSession.mockImplementation(async (id: string) => {
+    if (id === 'parent-A') await gate
+    return original(id)
+  })
+  const pending = h.followup(childId, 'original question', true)
+  await h.flush()
+  await h.setAccess(childId, false, false)
+  release()
+  await pending
+  expect(normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))).toContain('original question')
+  expect(normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))).not.toContain('PRIVATE_B')
+
+  h.ctx.sessionQuery.readSession.mockImplementation(original)
+  await h.setAccess(childId, true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_C')
+  await h.followup(childId, 'after reopen', true)
+  const text = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(text).toContain('USER_C')
+  expect(text).not.toContain('PRIVATE_B')
+})
+
+test('closing access during attachment persistence strips the prepared sync block from fallback', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_DURING_SAVE')
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const saveStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.attachments.saveImage.mockImplementationOnce(async () => {
+    started()
+    await gate
+    return { id: 'synthetic-image', mediaType: 'image/png' }
+  })
+  const pending = h.call('sidechat.followup', {
+    childId,
+    lookupEnabled: true,
+    content: [
+      { type: 'text', text: 'question during save' },
+      { type: 'image', mediaType: 'image/png', data: Buffer.from('synthetic').toString('base64') },
+    ],
+  })
+  await saveStarted
+  await h.setAccess(childId, false, false)
+  release()
+  const result = await pending
+  expect(result.status).toBe(200)
+  const text = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(text).toContain('question during save')
+  expect(text).not.toContain('PRIVATE_DURING_SAVE')
+  expect(text).not.toContain('[主会话新增用户消息]')
+  expect(text).toContain('不要调用')
+  expect((await h.executeResult(childId)).ok).toBe(false)
+})
+
+test('disabling only sync during unarchive strips the block but preserves lookup permission', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_SYNC_ONLY_OFF')
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const unarchiveStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.workspaceRegistry.unarchiveSession.mockImplementationOnce(async () => {
+    started()
+    await gate
+  })
+  const pending = h.followup(childId, 'sync-only off question', true)
+  await unarchiveStarted
+  await h.setAccess(childId, true, false)
+  release()
+  await pending
+  const text = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(text).toContain('sync-only off question')
+  expect(text).not.toContain('PRIVATE_SYNC_ONLY_OFF')
+  expect(text).not.toContain('[主会话新增用户消息]')
+  expect(text).toContain('需要时，请读取工作区文件')
+  expect((await h.executeResult(childId)).ok).toBe(true)
+})
+
+test('closing parent access aborts an in-flight authorized tool read', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_TOOL_READ')
+  const original = h.ctx.sessionQuery.readSession.getMockImplementation()!
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const readStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.sessionQuery.readSession.mockImplementation(async (id: string) => {
+    if (id === 'parent-A') { started(); await gate }
+    return original(id)
+  })
+  const pending = h.execute(childId)
+  await readStarted
+  await h.setAccess(childId, false, false)
+  release()
+  await expect(pending).rejects.toThrow(/aborted|unavailable|disabled/i)
+})
+
+test('dispose aborts an in-flight authorized tool read', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_DISPOSE_READ')
+  const original = h.ctx.sessionQuery.readSession.getMockImplementation()!
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const readStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.sessionQuery.readSession.mockImplementation(async (id: string) => {
+    if (id === 'parent-A') { started(); await gate }
+    return original(id)
+  })
+  const pending = h.execute(childId)
+  await readStarted
+  expect((await h.call('sidechat.dispose', { childId })).status).toBe(200)
+  release()
+  await expect(pending).rejects.toThrow(/aborted|unavailable|disabled/i)
+})
+
+test('a follow-up after stop is delivered normally', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_BEFORE_STOP')
+  await h.followup(childId, 'before stop', true)
+  h.finishTurn(childId)
+  expect((await h.call('sidechat.stop', { childId })).status).toBe(200)
+  await h.followup(childId, 'after stop', true)
+  const text = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(text).toContain('after stop')
+  expect(h.childStates.get(childId)!.delivered).toHaveLength(3)
+})
+
+test('stop during the initial unarchive wait cancels start without delivering the prompt', async () => {
+  const h = mount()
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const unarchiveStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.workspaceRegistry.unarchiveSession.mockImplementationOnce(async () => {
+    started()
+    await gate
+  })
+  const pending = h.call('sidechat.start', {
+    parentSessionId: 'parent-A',
+    content: [{ type: 'text', text: 'must not deliver' }],
+    lookupEnabled: true,
+  })
+  await unarchiveStarted
+  const childId = [...h.childStates.keys()][0]!
+  expect((await h.call('sidechat.stop', { childId })).status).toBe(200)
+  release()
+  const result = await pending
+  expect(result.status).toBe(409)
+  expect(h.childStates.get(childId)!.delivered).toHaveLength(0)
+})
+
+test('a queued follow-up is not retroactively authorized after lookup off then on', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true)
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const unarchiveStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.workspaceRegistry.unarchiveSession.mockImplementationOnce(async () => {
+    started()
+    await gate
+  })
+  const pending = h.followup(childId, 'queued question', true)
+  await unarchiveStarted
+  await h.setAccess(childId, false, false)
+  await h.setAccess(childId, true, false)
+  release()
+  await pending
+  const text = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(text).toContain('queued question')
+  expect(text).not.toContain('需要时，请读取工作区文件')
+  expect(text).toContain('不要调用')
+  const denied = await h.executeResult(childId)
+  expect(denied.ok).toBe(false)
+})
+
+test('a later lookup-off follow-up does not revoke an earlier queued lookup-on message', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_FOR_LOOKUP_ISOLATION')
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const unarchiveStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.workspaceRegistry.unarchiveSession.mockImplementationOnce(async () => {
+    started()
+    await gate
+  })
+  const firstPending = h.followup(childId, 'lookup-on question', true)
+  await unarchiveStarted
+  const second = h.followup(childId, 'lookup-off question', false)
+  release()
+  await Promise.all([firstPending, second])
+  const delivered = h.childStates.get(childId)!.delivered
+  const first = normalizeGuidance(delivered.at(-2))
+  expect(first).toContain('需要时，请读取工作区文件')
+  expect(first).toContain('USER_FOR_LOOKUP_ISOLATION')
+  expect(normalizeGuidance(delivered.at(-1))).toContain('不要调用')
+})
+
+test('a later lookup-off follow-up does not abort an earlier in-flight sync read', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_INFLIGHT_SYNC')
+  const original = h.ctx.sessionQuery.readSession.getMockImplementation()!
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const readStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.sessionQuery.readSession.mockImplementation(async (id: string) => {
+    if (id === 'parent-A') { started(); await gate }
+    return original(id)
+  })
+  const firstPending = h.followup(childId, 'in-flight lookup-on question', true)
+  await readStarted
+  const second = h.followup(childId, 'later lookup-off question', false)
+  release()
+  await Promise.all([firstPending, second])
+  const delivered = h.childStates.get(childId)!.delivered
+  const first = normalizeGuidance(delivered.at(-2))
+  expect(first).toContain('USER_INFLIGHT_SYNC')
+  expect(first).toContain('需要时，请读取工作区文件')
+  expect(normalizeGuidance(delivered.at(-1))).toContain('不要调用')
+})
+
+test('a queued earlier follow-up keeps its delta when a later message disables future sync', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const unarchiveStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.workspaceRegistry.unarchiveSession.mockImplementationOnce(async () => {
+    started()
+    await gate
+  })
+  const firstPending = h.followup(childId, 'queue blocker', true)
+  await unarchiveStarted
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_QUEUED_DELTA')
+  const earlierPending = h.followup(childId, 'earlier queued lookup-on', true)
+  const laterPending = h.followup(childId, 'later queued lookup-off', false)
+  release()
+  await Promise.all([firstPending, earlierPending, laterPending])
+  const delivered = h.childStates.get(childId)!.delivered
+  expect(normalizeGuidance(delivered.at(-2))).toContain('USER_QUEUED_DELTA')
+  expect(normalizeGuidance(delivered.at(-1))).toContain('不要调用')
+})
+
+test('a revision change during sync read discards the delta and retries without skipping messages', async () => {
+  const h = mount()
+  const childId = await h.startChat('parent-A', 'start', true, true)
+  const parent = h.parentLogs.get('parent-A')!
+  appendParentUser(parent, 'USER_A_RACE')
+  const original = h.ctx.sessionQuery.readSession.getMockImplementation()!
+  h.ctx.sessionQuery.readSession.mockImplementation(async (id: string) => {
+    const snapshot = await original(id)
+    if (id === 'parent-A') appendParentUser(parent, 'USER_B_RACE')
+    return snapshot
+  })
+  await h.followup(childId, 'race turn', true)
+  h.finishTurn(childId)
+  const first = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(first).not.toContain('USER_A_RACE')
+  expect(first).not.toContain('USER_B_RACE')
+
+  h.ctx.sessionQuery.readSession.mockImplementation(original)
+  await h.followup(childId, 'recovery turn', true)
+  const second = normalizeGuidance(h.childStates.get(childId)!.delivered.at(-1))
+  expect(second).toContain('USER_A_RACE')
+  expect(second).toContain('USER_B_RACE')
+})
+
+test('unload during agent creation cancels start and never delivers the first prompt', async () => {
+  const h = mount()
+  const originalCreate = h.ctx.agents.create
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const createStarted = new Promise<void>((resolve) => { started = resolve })
+  h.ctx.agents.create = async (options: unknown) => {
+    started()
+    await gate
+    return originalCreate(options)
+  }
+  const pending = h.call('sidechat.start', {
+    parentSessionId: 'parent-A',
+    content: [{ type: 'text', text: 'must not deliver after unload' }],
+    lookupEnabled: true,
+  })
+  await createStarted
+  h.unload()
+  release()
+  const result = await pending
+  expect(result.status).toBe(409)
+  expect([...h.childStates.values()].every((state) => state.delivered.length === 0)).toBe(true)
 })

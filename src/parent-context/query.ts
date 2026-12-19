@@ -537,6 +537,100 @@ function snapshotWatermark(snapshot: unknown, events: readonly SideSessionEvent[
   return `${events.length}:${inherited ?? 'none'}:${firstSeq}:${lastSeq}:${lastTime}:${lastType}`
 }
 
+/** Deterministic raw-snapshot metadata used by incremental parent sync. */
+export interface ParentSnapshotAnalysis {
+  /** Highest raw event seq in the snapshot (-1 for an empty log). */
+  throughSeq: number
+  /** True when event seqs are non-negative contiguous ascending from 0. */
+  sequenceOk: boolean
+  /** Missing raw seq ranges; ranges at or below a sync cursor are harmless. */
+  gaps: Array<{ start: number; end: number }>
+  /** Duplicate raw seqs; only duplicates after a sync cursor are unsafe. */
+  duplicateSeqs: number[]
+  /** Real human user-message seqs hidden by replace/remove surface operations. */
+  shadowedUserSeqs: number[]
+  /** Replace/remove rows whose affected range cannot be determined. */
+  unknownSurfaceSeqs: number[]
+  /** Missing, negative or non-integer seqs make the snapshot unbounded. */
+  invalid: boolean
+}
+
+/**
+ * Analyze raw snapshot continuity and surface replacements without reading body
+ * text into the result. Incremental sync only refuses ranges after its cursor:
+ * old pruning, compaction of already-scanned history and tool-result replacement
+ * therefore do not leave a side chat permanently degraded.
+ */
+export function analyzeParentSnapshot(events: readonly SideSessionEvent[]): ParentSnapshotAnalysis {
+  let invalid = false
+  let throughSeq = -1
+  const finite: Array<{ seq: number; event: SideSessionEvent; index: number }> = []
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]!
+    const raw = (event as { seq?: unknown }).seq
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+      invalid = true
+      continue
+    }
+    finite.push({ seq: raw, event, index })
+    if (raw > throughSeq) throughSeq = raw
+  }
+  finite.sort((a, b) => a.seq - b.seq || a.index - b.index)
+
+  const gaps: Array<{ start: number; end: number }> = []
+  const duplicateSeqs: number[] = []
+  const userSeqs = new Set<number>()
+  let expected = 0
+  let previous: number | undefined
+  for (const entry of finite) {
+    if (previous === entry.seq) {
+      duplicateSeqs.push(entry.seq)
+    } else {
+      if (entry.seq > expected) gaps.push({ start: expected, end: entry.seq - 1 })
+      expected = entry.seq + 1
+      previous = entry.seq
+    }
+    if (entry.event.type !== 'user/message') continue
+    const data = isRecord(entry.event.data) ? entry.event.data : {}
+    const source = isRecord(data.source) ? data.source : undefined
+    if (source?.kind === 'user') userSeqs.add(entry.seq)
+  }
+
+  const shadowedUserSeqs = new Set<number>()
+  const unknownSurfaceSeqs: number[] = []
+  for (const { seq, event } of finite) {
+    const op = foldSurfaceOp((event as { surfaceOp?: unknown }).surfaceOp, event, seq)
+    if (op.kind !== 'remove' && op.kind !== 'replace') continue
+    const sources = op.sourceSeqs ?? []
+    for (const sourceSeq of sources) {
+      if (userSeqs.has(sourceSeq)) shadowedUserSeqs.add(sourceSeq)
+    }
+    if (op.kind === 'replace') {
+      const start = op.startSeq ?? (sources.length > 0 ? Math.min(...sources) : undefined)
+      const end = op.endSeq ?? (sources.length > 0 ? Math.max(...sources) : undefined)
+      if (start !== undefined && end !== undefined && start <= end) {
+        for (const userSeq of userSeqs) {
+          if (userSeq >= start && userSeq <= end) shadowedUserSeqs.add(userSeq)
+        }
+      } else if (sources.length === 0) {
+        unknownSurfaceSeqs.push(seq)
+      }
+    } else if (sources.length === 0) {
+      unknownSurfaceSeqs.push(seq)
+    }
+  }
+
+  return {
+    throughSeq,
+    sequenceOk: !invalid && gaps.length === 0 && duplicateSeqs.length === 0,
+    gaps,
+    duplicateSeqs: [...new Set(duplicateSeqs)].sort((a, b) => a - b),
+    shadowedUserSeqs: [...shadowedUserSeqs].sort((a, b) => a - b),
+    unknownSurfaceSeqs: [...new Set(unknownSurfaceSeqs)].sort((a, b) => a - b),
+    invalid,
+  }
+}
+
 /**
  * Small bounded LRU cache of DERIVED sanitized events, keyed by session id.
  *
@@ -552,7 +646,7 @@ function snapshotWatermark(snapshot: unknown, events: readonly SideSessionEvent[
  * uncached rather than letting one entry exceed the memory budget.
  */
 export class ParentEventCache {
-  private readonly entries = new Map<string, { watermark: string; events: readonly ParentEvent[]; chars: number; revision: string }>()
+  private readonly entries = new Map<string, { watermark: string; events: readonly ParentEvent[]; chars: number; revision: string; analysis: ParentSnapshotAnalysis }>()
   private readonly maxEntries: number
   private readonly maxTotalChars: number
   private totalChars = 0
@@ -579,17 +673,21 @@ export class ParentEventCache {
   }
 
   /**
-   * Return a cached entry without reading the session log when the host can
-   * supply a cheap change token (live session seq + creation time, or a cold
-   * persisted metadata revision). Requires an exact non-empty revision match.
+   * Return a cached entry plus raw-snapshot metadata without reading the log.
+   * Used by incremental sync so revision hits also retain continuity evidence.
    */
-  getCached(sessionId: string, revision: string | undefined): readonly ParentEvent[] | undefined {
+  getCachedSnapshot(sessionId: string, revision: string | undefined): { events: readonly ParentEvent[]; analysis: ParentSnapshotAnalysis } | undefined {
     if (revision === undefined) return undefined
     const hit = this.entries.get(sessionId)
     if (hit === undefined || hit.revision !== revision) return undefined
     this.entries.delete(sessionId)
     this.entries.set(sessionId, hit)
-    return hit.events
+    return { events: hit.events, analysis: hit.analysis }
+  }
+
+  /** Return a cached derived entry on an exact revision match. */
+  getCached(sessionId: string, revision: string | undefined): readonly ParentEvent[] | undefined {
+    return this.getCachedSnapshot(sessionId, revision)?.events
   }
 
   get(sessionId: string, snapshot: unknown, revision?: string): readonly ParentEvent[] {
@@ -618,7 +716,8 @@ export class ParentEventCache {
     while (this.entries.size >= this.maxEntries || (this.entries.size > 0 && this.totalChars + chars > this.maxTotalChars)) {
       this.evictOldest()
     }
-    this.entries.set(sessionId, { watermark, events, chars, revision })
+    const analysis = analyzeParentSnapshot(rawEvents)
+    this.entries.set(sessionId, { watermark, events, chars, revision, analysis })
     this.totalChars += chars
     return events
   }

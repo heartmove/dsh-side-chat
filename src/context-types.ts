@@ -51,7 +51,12 @@ export interface SideSessionEvent {
   seq: number
   time: number
   data: Record<string, unknown>
-  surfaceOp?: 'append' | 'replace' | 'remove'
+  surfaceOp?: 'append' | 'replace' | 'remove' | {
+    op: 'append' | 'replace' | 'remove'
+    startSeq?: number
+    endSeq?: number
+    sourceEventSeqs?: number[]
+  }
   sourceEventSeqs?: number[]
 }
 
