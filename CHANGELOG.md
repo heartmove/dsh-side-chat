@@ -1,5 +1,7 @@
 # Unreleased
 
+- 权限变更未获确认时面板暂停查阅及同步。追问同时检查本条许可与 Host 授权，重复开启时重新建立同步边界。
+
 ## 父会话按需查询工具（Issue #3）
 
 - **新增 scoped 只读工具 `sidechat_parent_context`**：只在侧边聊天 Agent 的 setup 中注册，

@@ -895,7 +895,9 @@ function buildApi(
       return parentSyncAccess(record)
     }
     if (!previous.lookupEnabled) record.lookupAbort = new AbortController()
-    if (syncEnabled && !previous.syncEnabled) {
+    // A retry after a lost response may look like an already-enabled switch.
+    // Always begin at the new, explicit consent boundary.
+    if (syncEnabled) {
       const generation = previous.generation + 1
       record.parentSync = {
         ...previous,
@@ -1212,7 +1214,9 @@ function buildApi(
     const syncGeneration = record.parentSync.syncGeneration
     const cancelEpoch = record.cancelEpoch
     const admittedLookup = lookupEnabled && record.parentSync.lookupEnabled
-    const admittedSync = admittedLookup && record.parentSync.syncEnabled
+    // A per-message flag may narrow but never expand the Host's grant.
+    // Old clients and clients without a confirmed enable cannot inject deltas.
+    const admittedSync = admittedLookup && record.parentSync.syncEnabled && optionalBoolean(payload, 'syncEnabled')
 
     return serializeParentSync(record, async (): Promise<{ accepted: true }> => {
       if (isParentSyncCancelled(record, cancelEpoch)) return { accepted: true }

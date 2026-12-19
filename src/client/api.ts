@@ -81,7 +81,7 @@ async function call<T>(method: string, payload: Record<string, unknown>): Promis
 export const api = {
   start: (args: { parentSessionId: string; content: PromptContentPart[]; lookupEnabled: boolean; syncEnabled?: boolean; provider?: string; model?: string; reasoningEffort?: string; preset?: string }) =>
     call<{ childId: string; provider: string; model: string; reasoningEffort?: string; lookupEnabled: boolean; syncEnabled: boolean }>('sidechat.start', args),
-  followup: (args: { childId: string; content: PromptContentPart[]; lookupEnabled: boolean }) =>
+  followup: (args: { childId: string; content: PromptContentPart[]; lookupEnabled: boolean; syncEnabled: boolean }) =>
     call<{ accepted: true }>('sidechat.followup', args),
   setParentAccess: (args: { childId: string; lookupEnabled: boolean; syncEnabled: boolean }) =>
     call<{ lookupEnabled: boolean; syncEnabled: boolean }>('sidechat.setParentAccess', args),

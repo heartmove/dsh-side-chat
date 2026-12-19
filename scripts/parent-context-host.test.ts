@@ -238,8 +238,8 @@ function mount(options: HarnessOptions = {}) {
     return result.body.value.childId as string
   }
 
-  async function followup(childId: string, text: string, lookupEnabled: boolean, syncEnabled?: boolean) {
-    const result = await call('sidechat.followup', { childId, content: [{ type: 'text', text }], lookupEnabled, ...(syncEnabled === undefined ? {} : { syncEnabled }) })
+  async function followup(childId: string, text: string, lookupEnabled: boolean, syncEnabled = lookupEnabled) {
+    const result = await call('sidechat.followup', { childId, content: [{ type: 'text', text }], lookupEnabled, syncEnabled })
     expect(result.status).toBe(200)
   }
 
@@ -759,6 +759,7 @@ test('closing access during attachment persistence strips the prepared sync bloc
   const pending = h.call('sidechat.followup', {
     childId,
     lookupEnabled: true,
+    syncEnabled: true,
     content: [
       { type: 'text', text: 'question during save' },
       { type: 'image', mediaType: 'image/png', data: Buffer.from('synthetic').toString('base64') },
@@ -1023,4 +1024,84 @@ test('unload during agent creation cancels start and never delivers the first pr
   const result = await pending
   expect(result.status).toBe(409)
   expect([...h.childStates.values()].every((state) => state.delivered.length === 0)).toBe(true)
+})
+
+// Transport failure can leave the host enabled while the UI has rolled back.
+// This is a per-message ceiling, never a way to opt into sync.
+test('a lost enable response cannot authorize a follow-up showing sync off', async () => {
+  const h = mount()
+  const id = await h.startChat('parent-A', 'start', true, false)
+  await h.setAccess(id, true, true) // response lost, client still shows OFF
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_UNACKED')
+  await h.followup(id, 'question from rolled-back panel', true, false)
+  const text = normalizeGuidance(h.childStates.get(id)!.delivered.at(-1))
+  expect(text).not.toContain('[主会话新增用户消息]')
+  expect(text).not.toContain('PRIVATE_UNACKED')
+  expect(await h.execute(id)).toContain('PRIVATE_UNACKED') // manual lookup stays available
+})
+
+test('retrying an unacknowledged enable without sending rebaselines at the retry', async () => {
+  const h = mount()
+  const id = await h.startChat('parent-A', 'start', true, false)
+  await h.setAccess(id, true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'PRIVATE_B')
+  await h.setAccess(id, true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'USER_C')
+  await h.followup(id, 'after retry', true, true)
+  const text = normalizeGuidance(h.childStates.get(id)!.delivered.at(-1))
+  expect(text).toContain('USER_C')
+  expect(text).not.toContain('PRIVATE_B')
+})
+
+test('sync-only off, failed change and rapid re-enable do not replay disabled history', async () => {
+  const h = mount()
+  const id = await h.startChat('parent-A', 'start', true, true)
+  const log = h.parentLogs.get('parent-A')!
+  appendParentUser(log, 'USER_A')
+  await h.followup(id, 'first', true, true)
+  const last = () => normalizeGuidance(h.childStates.get(id)!.delivered.at(-1))
+  expect(last()).toContain('USER_A')
+  await h.setAccess(id, true, false)
+  appendParentUser(log, 'PRIVATE_B')
+  const refused = await h.call('sidechat.setParentAccess', { childId: id, lookupEnabled: false, syncEnabled: true })
+  expect(refused.status).toBe(400)
+  await h.setAccess(id, true, true)
+  await h.setAccess(id, true, false)
+  await h.setAccess(id, true, true)
+  appendParentUser(log, 'USER_C')
+  await h.followup(id, 'after reopen', true, true)
+  expect(last()).toContain('USER_C')
+  expect(last()).not.toContain('PRIVATE_B')
+  expect(last()).not.toContain('USER_A')
+})
+
+test('failed delivery does not consume the delta and one sibling cannot consume it for another', async () => {
+  const h = mount()
+  const id = await h.startChat('parent-A', 'first', true, true)
+  const other = await h.startChat('parent-A', 'other', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'RETRY_ME')
+  const agent = h.childStates.get(id)!.agent
+  const original = agent.followup
+  agent.followup = () => { throw new Error('synthetic queue rejection') }
+  const result = await h.call('sidechat.followup', { childId: id, content: [{ type: 'text', text: 'try' }], lookupEnabled: true, syncEnabled: true })
+  expect(result.status).toBeGreaterThanOrEqual(400)
+  agent.followup = original
+  for (const child of [other, id]) {
+    await h.followup(child, 'retry', true, true)
+    expect(normalizeGuidance(h.childStates.get(child)!.delivered.at(-1))).toContain('RETRY_ME')
+  }
+})
+
+test('a missing sync flag does not inherit Host consent and a flag cannot enable a disabled Host', async () => {
+  const h = mount()
+  const id = await h.startChat('parent-A', 'start', true, true)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'DO_NOT_SYNC')
+  const result = await h.call('sidechat.followup', { childId: id, lookupEnabled: true, content: [{ type: 'text', text: 'legacy' }] })
+  expect(result.status).toBe(200)
+  await h.setAccess(id, true, false)
+  appendParentUser(h.parentLogs.get('parent-A')!, 'STILL_OFF')
+  await h.followup(id, 'cannot opt in here', true, true)
+  for (const message of h.childStates.get(id)!.delivered.slice(-2)) {
+    expect(normalizeGuidance(message)).not.toContain('[主会话新增用户消息]')
+  }
 })

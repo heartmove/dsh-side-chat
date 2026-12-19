@@ -431,6 +431,10 @@ image/file placeholders and media payloads never enter the sync block.
   are not backfilled. Reads, delivery and cursor commits are serialized per side
   chat. Stop, delete and unload abort in-flight reads; stale results neither
   inject content nor advance the cursor.
+- **If the switch request fails**, this panel pauses both permissions until you
+  set access again. A network failure cannot recall in-flight or already queued
+  messages. Each follow-up must also opt in to sync. Retrying an enable starts
+  a new boundary even if the previous acknowledgement was lost.
 - **Deterministic budget:** at most the newest 5 messages are kept and rendered
   chronologically. One block is limited to a ~800-token deterministic estimate,
   2,400 characters and 6,000 UTF-8 bytes. Older over-budget messages are marked
