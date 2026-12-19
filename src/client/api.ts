@@ -18,6 +18,8 @@ export interface SidechatListItem {
   childId: string
   running: boolean
   runningSince?: number
+  lookupEnabled: boolean
+  syncEnabled: boolean
 }
 
 /** Browser-submitted prompt content part (text or base64 image). */
@@ -64,19 +66,25 @@ export interface SidechatPermissions {
 
 /** Call one /sidechat/api method. */
 async function call<T>(method: string, payload: Record<string, unknown>): Promise<SidechatResult<T>> {
-  const res = await fetch(`/sidechat/api/${method}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  return (await res.json()) as SidechatResult<T>
+  try {
+    const res = await fetch(`/sidechat/api/${method}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    return (await res.json()) as SidechatResult<T>
+  } catch (error) {
+    return { ok: false, error: { code: 'network-error', message: error instanceof Error ? error.message : String(error) } }
+  }
 }
 
 export const api = {
-  start: (args: { parentSessionId: string; content: PromptContentPart[]; lookupEnabled: boolean; provider?: string; model?: string; reasoningEffort?: string; preset?: string }) =>
-    call<{ childId: string; provider: string; model: string; reasoningEffort?: string }>('sidechat.start', args),
-  followup: (args: { childId: string; content: PromptContentPart[]; lookupEnabled: boolean }) =>
+  start: (args: { parentSessionId: string; content: PromptContentPart[]; lookupEnabled: boolean; syncEnabled?: boolean; provider?: string; model?: string; reasoningEffort?: string; preset?: string }) =>
+    call<{ childId: string; provider: string; model: string; reasoningEffort?: string; lookupEnabled: boolean; syncEnabled: boolean }>('sidechat.start', args),
+  followup: (args: { childId: string; content: PromptContentPart[]; lookupEnabled: boolean; syncEnabled: boolean }) =>
     call<{ accepted: true }>('sidechat.followup', args),
+  setParentAccess: (args: { childId: string; lookupEnabled: boolean; syncEnabled: boolean }) =>
+    call<{ lookupEnabled: boolean; syncEnabled: boolean }>('sidechat.setParentAccess', args),
   list: (args: { parentSessionId: string }) =>
     call<{ items: SidechatListItem[] }>('sidechat.list', args),
   history: (args: { childId: string }) =>

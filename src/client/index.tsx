@@ -44,6 +44,9 @@ import { SUBCHAT_PREFS_DEFAULTS, type SubchatPrefs } from '../settings-shared.ts
 import css from './client.module.css'
 import './layout.css'
 
+/** Host access mutations are serialized across all panel sessions in this activation. */
+let accessMutationRevision = 0
+
 /** Services required before mounting. */
 export const inject = ['sessions', 'locale', 'slots', 'conversation', 'uiSession']
 
@@ -67,6 +70,7 @@ interface PanelState {
   /** Browser-owned draft images (object URLs); serialized on send. */
   attachments: ComposerAttachment[]
   lookup: boolean
+  sync: boolean
   directory: SidechatDirectory | null
   permissions: SidechatPermissions | null
   provider: string
@@ -87,6 +91,8 @@ interface SidechatSnapshot {
   panel: PanelState
   anchor: SelectionAnchor | null
   prefs: SubchatPrefs
+  /** True while any Host access mutation is in flight. */
+  accessPending: boolean
   /** The current main conversation's pending user-question dialog (null = none). */
   mainQuestion: SideQuestionItem[] | null
   /** Question ids the user deleted from the panel list. */
@@ -101,6 +107,8 @@ interface SidechatSnapshot {
 
 /** The whole browser-side store (one per activation). */
 interface SidechatStore {
+  /** A lost acknowledgement cannot be undone by a later list refresh. */
+  unconfirmedAccess: Set<string>
   getSnapshot(): SidechatSnapshot
   subscribe(fn: () => void): () => void
   setCurrent(current: string | undefined): void
@@ -117,6 +125,8 @@ interface SidechatStore {
   setDockAvailable(available: boolean): void
   setActive(childId: string): void
   patch(partial: Partial<PanelState>): void
+  setAccessPending(pending: boolean): void
+  updatePanelForSession(parentSessionId: string, update: (panel: PanelState) => Partial<PanelState>): void
 }
 
 function emptyPanel(): PanelState {
@@ -130,6 +140,7 @@ function emptyPanel(): PanelState {
     attachment: null,
     attachments: [],
     lookup: false,
+    sync: false,
     directory: null,
     permissions: null,
     provider: '',
@@ -156,6 +167,7 @@ function createStore(): SidechatStore {
   // whose sidebar services are missing flips this to false and the panel
   // renders floating instead of nowhere.
   let dockAvailable = true
+  let accessPending = false
   // Per-conversation panel state so switching away and back restores the side
   // chats instead of resetting them. The side chats stay live on the host, so
   // the client must remember each conversation's open panel + active child.
@@ -166,14 +178,15 @@ function createStore(): SidechatStore {
   let dockLaunch: (() => void) | null = null
   // Cached snapshot: useSyncExternalStore compares identity, so the object is
   // only rebuilt on a mutation — never inside getSnapshot itself.
-  let snapshot: SidechatSnapshot = { current, panel, anchor, prefs, mainQuestion, dismissedQuestionIds, dockAvailable }
+  let snapshot: SidechatSnapshot = { current, panel, anchor, prefs, mainQuestion, dismissedQuestionIds, dockAvailable, accessPending }
 
   const notify = (): void => {
-    snapshot = { current, panel, anchor, prefs, mainQuestion, dismissedQuestionIds, dockAvailable }
+    snapshot = { current, panel, anchor, prefs, mainQuestion, dismissedQuestionIds, dockAvailable, accessPending }
     for (const fn of [...listeners]) fn()
   }
 
   return {
+    unconfirmedAccess: new Set(),
     getSnapshot: () => snapshot,
     subscribe: (fn) => {
       listeners.add(fn)
@@ -233,11 +246,33 @@ function createStore(): SidechatStore {
       notify()
     },
     setActive(childId) {
-      panel = { ...panel, activeChildId: childId, messages: [], error: null }
+      const item = panel.items.find((entry) => entry.childId === childId)
+      panel = {
+        ...panel,
+        activeChildId: childId,
+        messages: [],
+        error: null,
+        lookup: item?.lookupEnabled ?? panel.lookup,
+        sync: item?.syncEnabled ?? false,
+      }
       notify()
     },
     patch(partial) {
       panel = { ...panel, ...partial }
+      notify()
+    },
+    setAccessPending(pending) {
+      if (pending === accessPending) return
+      accessPending = pending
+      notify()
+    },
+    updatePanelForSession(parentSessionId, update) {
+      const apply = (value: PanelState): PanelState => ({ ...value, ...update(value) })
+      if (panel.parentSessionId === parentSessionId) panel = apply(panel)
+      else {
+        const existing = bySession.get(parentSessionId)
+        if (existing !== undefined) bySession.set(parentSessionId, apply(existing))
+      }
       notify()
     },
   }
@@ -331,8 +366,23 @@ function base64ObjectUrl(mediaType: string, data: string): string {
 
 /** Pull the side-chat list for one parent conversation. */
 async function refreshList(store: SidechatStore, parentSessionId: string): Promise<void> {
+  const revision = accessMutationRevision
   const result = await api.list({ parentSessionId })
-  if (result.ok) store.patch({ items: result.value.items })
+  if (!result.ok) return
+  const current = store.getSnapshot().panel
+  if (current.parentSessionId !== parentSessionId) return
+  const canApplyAccess = accessMutationRevision === revision && !store.getSnapshot().accessPending
+  const items = result.value.items.map((item) => {
+    if (store.unconfirmedAccess.has(item.childId)) return { ...item, lookupEnabled: false, syncEnabled: false }
+    if (canApplyAccess) return item
+    const existing = current.items.find((candidate) => candidate.childId === item.childId)
+    return existing === undefined ? item : { ...item, lookupEnabled: existing.lookupEnabled, syncEnabled: existing.syncEnabled }
+  })
+  const active = canApplyAccess ? items.find((item) => item.childId === current.activeChildId) : undefined
+  store.patch({
+    items,
+    ...(active === undefined ? {} : { lookup: active.lookupEnabled, sync: active.syncEnabled }),
+  })
 }
 
 /** Optimistically flip one side-chat's running flag before the list round-trip. */
@@ -676,7 +726,9 @@ function SelectionMenu(props: { store: SidechatStore; t: (key: SidechatLocaleKey
     if (local === null || current === undefined) return
     const parentSessionId = current
     const text = local.text
+    if (props.store.getSnapshot().accessPending) return
     const snap = props.store.getSnapshot().panel
+    if (snap.parentSessionId !== parentSessionId) return
     if (prefs.sendImmediately) {
       const content: PromptContentPart[] = [
         { type: 'text', text },
@@ -685,22 +737,26 @@ function SelectionMenu(props: { store: SidechatStore; t: (key: SidechatLocaleKey
       void api.start({
         parentSessionId,
         content,
-        lookupEnabled: prefs.lookupDefault,
+        lookupEnabled: snap.lookup,
+        syncEnabled: snap.sync,
         ...(snap.provider !== '' ? { provider: snap.provider } : {}),
         ...(snap.model !== '' ? { model: snap.model } : {}),
         ...(snap.effort !== '' ? { reasoningEffort: snap.effort } : {}),
       }).then((result) => {
-        if (result.ok) {
-          props.store.openPanel(parentSessionId)
-          props.store.setActive(result.value.childId)
-          props.store.patch({
-            provider: result.value.provider,
-            model: result.value.model,
-            effort: result.value.reasoningEffort ?? '',
-          })
-          void refreshList(props.store, parentSessionId)
-          void refreshDirectory(props.store)
-        }
+        if (!result.ok) return
+        const after = props.store.getSnapshot().panel
+        if (after.parentSessionId !== parentSessionId) return
+        props.store.openPanel(parentSessionId)
+        props.store.setActive(result.value.childId)
+        props.store.patch({
+          provider: result.value.provider,
+          model: result.value.model,
+          effort: result.value.reasoningEffort ?? '',
+          lookup: result.value.lookupEnabled,
+          sync: result.value.syncEnabled,
+        })
+        void refreshList(props.store, parentSessionId)
+        void refreshDirectory(props.store)
       })
     } else {
       // Stage the selection as an attachment; a new side chat is created on
@@ -726,8 +782,9 @@ function SelectionMenu(props: { store: SidechatStore; t: (key: SidechatLocaleKey
     if (local === null || current === undefined) return
     const parentSessionId = current
     const text = local.text
-    const active = props.store.getSnapshot().panel.activeChildId
-    if (active === null) return
+    const snapshot = props.store.getSnapshot()
+    const active = snapshot.panel.activeChildId
+    if (active === null || snapshot.accessPending || snapshot.panel.parentSessionId !== parentSessionId) return
     props.store.openPanel(parentSessionId)
     if (prefs.sendImmediately) {
       const content: PromptContentPart[] = [
@@ -735,7 +792,7 @@ function SelectionMenu(props: { store: SidechatStore; t: (key: SidechatLocaleKey
         ...(prefs.defaultPrompt.trim() !== '' ? [{ type: 'text' as const, text: prefs.defaultPrompt.trim() }] : []),
       ]
       setItemRunning(props.store, active, true)
-      void api.followup({ childId: active, content, lookupEnabled: prefs.lookupDefault }).then((result) => {
+      void api.followup({ childId: active, content, lookupEnabled: snapshot.panel.lookup, syncEnabled: snapshot.panel.sync }).then((result) => {
         if (!result.ok) props.store.patch({ error: result.error.message })
         void refreshList(props.store, parentSessionId)
         void refreshHistory(props.store, active)
@@ -952,7 +1009,7 @@ function SidechatPanel(props: {
   /** A built-in sidebar overlay (fullscreen preview / floating panel) owns the viewport: hide this panel. */
   conflictHidden?: boolean
 }) {
-  const { panel, mainQuestion, dismissedQuestionIds } = useSyncExternalStore(props.store.subscribe, props.store.getSnapshot)
+  const { panel, mainQuestion, dismissedQuestionIds, accessPending } = useSyncExternalStore(props.store.subscribe, props.store.getSnapshot)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const markdownLabels = useMemo(() => ({
     code: { copyLabel: props.t('panel.copy'), copiedLabel: props.t('panel.copied') },
@@ -1117,56 +1174,65 @@ function SidechatPanel(props: {
   }, [panel.open, panel.activeChildId, props.store])
 
   const send = useCallback(() => {
-    const draft = panel.draft.trim()
-    const attachment = panel.attachment === null ? '' : panel.attachment
+    const initial = props.store.getSnapshot().panel
+    if (props.store.getSnapshot().accessPending) return
+    const draft = initial.draft.trim()
+    const attachment = initial.attachment === null ? '' : initial.attachment
     const text = attachment === '' ? draft : (draft === '' ? attachment : `${attachment}\n\n${draft}`)
-    void serializeImages(panel.attachments).then((imageParts) => {
+    void serializeImages(initial.attachments).then((imageParts) => {
+      const latest = props.store.getSnapshot().panel
+      if (props.store.getSnapshot().accessPending || latest.activeChildId !== initial.activeChildId || latest.parentSessionId !== initial.parentSessionId) return
       const content: PromptContentPart[] = [...imageParts, ...(text === '' ? [] : [{ type: 'text', text }] as PromptContentPart[])]
       if (content.length === 0) return
-      const toRelease = panel.attachments
+      const toRelease = latest.attachments
       props.store.patch({ draft: '', attachment: null, attachments: [] })
       toRelease.forEach(releaseDraftImage)
 
-      if (panel.activeChildId === null) {
+      if (latest.activeChildId === null) {
         void api.start({
-          parentSessionId: panel.parentSessionId,
+          parentSessionId: latest.parentSessionId,
           content,
-          lookupEnabled: panel.lookup,
-          ...(panel.provider !== '' ? { provider: panel.provider } : {}),
-          ...(panel.model !== '' ? { model: panel.model } : {}),
-          ...(panel.effort !== '' ? { reasoningEffort: panel.effort } : {}),
-          ...(panel.preset !== '' ? { preset: panel.preset } : {}),
+          lookupEnabled: latest.lookup,
+          syncEnabled: latest.sync,
+          ...(latest.provider !== '' ? { provider: latest.provider } : {}),
+          ...(latest.model !== '' ? { model: latest.model } : {}),
+          ...(latest.effort !== '' ? { reasoningEffort: latest.effort } : {}),
+          ...(latest.preset !== '' ? { preset: latest.preset } : {}),
         }).then((result) => {
-          if (result.ok) {
-            props.store.setActive(result.value.childId)
-            props.store.patch({
-              provider: result.value.provider,
-              model: result.value.model,
-              effort: result.value.reasoningEffort ?? '',
-            })
-            void refreshList(props.store, panel.parentSessionId)
-            void refreshDirectory(props.store)
-          } else {
+          if (!result.ok) {
             props.store.patch({ error: result.error.message })
+            return
           }
+          const after = props.store.getSnapshot().panel
+          if (after.parentSessionId !== latest.parentSessionId || after.activeChildId !== initial.activeChildId) return
+          props.store.setActive(result.value.childId)
+          props.store.patch({
+            provider: result.value.provider,
+            model: result.value.model,
+            effort: result.value.reasoningEffort ?? '',
+            lookup: result.value.lookupEnabled,
+            sync: result.value.syncEnabled,
+          })
+          void refreshList(props.store, latest.parentSessionId)
+          void refreshDirectory(props.store)
         })
         return
       }
 
-      const childId = panel.activeChildId
+      const childId = latest.activeChildId
       setItemRunning(props.store, childId, true)
-      void api.followup({ childId, content, lookupEnabled: panel.lookup }).then((result) => {
+      void api.followup({ childId, content, lookupEnabled: latest.lookup, syncEnabled: latest.sync }).then((result) => {
         if (!result.ok) {
           setItemRunning(props.store, childId, false)
           props.store.patch({ error: result.error.message })
         }
-        void refreshList(props.store, panel.parentSessionId)
+        void refreshList(props.store, latest.parentSessionId)
         void refreshHistory(props.store, childId)
       })
     }).catch((error: unknown) => {
       props.store.patch({ error: error instanceof Error ? error.message : String(error) })
     })
-  }, [panel, props.store])
+  }, [props.store])
 
   const stop = useCallback(() => {
     if (panel.activeChildId === null) return
@@ -1177,6 +1243,39 @@ function SidechatPanel(props: {
       void refreshHistory(props.store, childId)
     })
   }, [panel, props.store])
+
+  const updateParentAccess = useCallback((lookupEnabled: boolean, syncEnabled: boolean) => {
+    if (props.store.getSnapshot().accessPending) return
+    const childId = panel.activeChildId
+    const nextSync = lookupEnabled && syncEnabled
+    if (childId === null) {
+      props.store.patch({ lookup: lookupEnabled, sync: nextSync })
+      return
+    }
+    const revision = ++accessMutationRevision
+    props.store.patch({ lookup: lookupEnabled, sync: nextSync })
+    props.store.setAccessPending(true)
+    void api.setParentAccess({ childId, lookupEnabled, syncEnabled: nextSync }).then((result) => {
+      if (accessMutationRevision !== revision) return
+      accessMutationRevision += 1
+      if (result.ok) props.store.unconfirmedAccess.delete(childId)
+      else props.store.unconfirmedAccess.add(childId)
+      const access = result.ok ? result.value : { lookupEnabled: false, syncEnabled: false }
+      props.store.updatePanelForSession(panel.parentSessionId, (target) => {
+        const patch: Partial<PanelState> = {}
+        if (target.activeChildId === childId) {
+          Object.assign(patch, { lookup: access.lookupEnabled, sync: access.syncEnabled })
+          patch.error = result.ok ? null : props.t('panel.accessUnconfirmed') + ' ' + result.error.message
+        }
+        patch.items = target.items.map((item) => item.childId === childId
+          ? { ...item, lookupEnabled: access.lookupEnabled, syncEnabled: access.syncEnabled }
+          : item)
+        return patch
+      })
+      props.store.setAccessPending(false)
+      if (result.ok) void refreshList(props.store, panel.parentSessionId)
+    })
+  }, [panel.activeChildId, panel.parentSessionId, props.store, props.t])
 
   const onModelSelect = useCallback((provider: string, model: string, effort?: string) => {
     // Always update the panel selection; only a live child can receive the
@@ -1650,6 +1749,7 @@ function SidechatPanel(props: {
               type="button"
               className={css.primary}
               aria-label={activeRunning ? props.t('panel.stop') : props.t('panel.send')}
+              disabled={accessPending && !activeRunning}
               onClick={activeRunning ? stop : send}
             >
               {activeRunning ? <IconStopFillRegular size={16} /> : <IconSendOutlineRegular size={16} />}
@@ -1661,9 +1761,19 @@ function SidechatPanel(props: {
           <input
             type="checkbox"
             checked={panel.lookup}
-            onChange={(e) => { props.store.patch({ lookup: e.target.checked }) }}
+            disabled={accessPending}
+            onChange={(e) => { updateParentAccess(e.target.checked, e.target.checked && panel.sync) }}
           />
           <span>{props.t('panel.lookup')}</span>
+        </label>
+        <label className={css.panelLookup} title={props.t('panel.syncDesc')}>
+          <input
+            type="checkbox"
+            checked={panel.sync}
+            disabled={accessPending || !panel.lookup}
+            onChange={(e) => { updateParentAccess(panel.lookup, e.target.checked) }}
+          />
+          <span>{props.t('panel.sync')}</span>
         </label>
       </div>
 
@@ -2044,8 +2154,8 @@ export function apply(ctx: Context): void {
     const trimmed = text.trim()
     if (trimmed === '') return false
     const parentSessionId = currentSessionId()
-    if (parentSessionId === undefined) return false
-    const panel = store.getSnapshot().panel
+    const { panel, accessPending } = store.getSnapshot()
+    if (parentSessionId === undefined || accessPending || panel.parentSessionId !== parentSessionId) return false
     const content: PromptContentPart[] = [{ type: 'text', text: trimmed }]
 
     // Reuse the active side chat, else the first existing one, else create one —
@@ -2057,14 +2167,17 @@ export function apply(ctx: Context): void {
         parentSessionId,
         content,
         lookupEnabled: panel.lookup,
+        syncEnabled: panel.sync,
         ...(panel.provider !== '' ? { provider: panel.provider } : {}),
         ...(panel.model !== '' ? { model: panel.model } : {}),
         ...(panel.effort !== '' ? { reasoningEffort: panel.effort } : {}),
       })
       if (result.ok) {
+        const after = store.getSnapshot().panel
+        if (after.parentSessionId !== parentSessionId) return false
         store.openPanel(parentSessionId)
         store.setActive(result.value.childId)
-        store.patch({ provider: result.value.provider, model: result.value.model, effort: result.value.reasoningEffort ?? '' })
+        store.patch({ provider: result.value.provider, model: result.value.model, effort: result.value.reasoningEffort ?? '', lookup: result.value.lookupEnabled, sync: result.value.syncEnabled })
         void refreshList(store, parentSessionId)
         void refreshDirectory(store)
         return true
@@ -2075,7 +2188,8 @@ export function apply(ctx: Context): void {
     const childId = target
     if (childId !== panel.activeChildId) store.setActive(childId)
     setItemRunning(store, childId, true)
-    const result = await api.followup({ childId, content, lookupEnabled: panel.lookup })
+    const selected = store.getSnapshot().panel
+    const result = await api.followup({ childId, content, lookupEnabled: selected.lookup, syncEnabled: selected.sync })
     if (!result.ok) {
       setItemRunning(store, childId, false)
       store.patch({ error: result.error.message })
@@ -2090,21 +2204,24 @@ export function apply(ctx: Context): void {
     const trimmed = text.trim()
     if (trimmed === '') return false
     const parentSessionId = currentSessionId()
-    if (parentSessionId === undefined) return false
-    const panel = store.getSnapshot().panel
+    const { panel, accessPending } = store.getSnapshot()
+    if (parentSessionId === undefined || accessPending || panel.parentSessionId !== parentSessionId) return false
     const content: PromptContentPart[] = [{ type: 'text', text: trimmed }]
     const result = await api.start({
       parentSessionId,
       content,
       lookupEnabled: panel.lookup,
+      syncEnabled: panel.sync,
       ...(panel.provider !== '' ? { provider: panel.provider } : {}),
       ...(panel.model !== '' ? { model: panel.model } : {}),
       ...(panel.effort !== '' ? { reasoningEffort: panel.effort } : {}),
     })
     if (result.ok) {
+      const after = store.getSnapshot().panel
+      if (after.parentSessionId !== parentSessionId) return false
       store.openPanel(parentSessionId)
       store.setActive(result.value.childId)
-      store.patch({ provider: result.value.provider, model: result.value.model, effort: result.value.reasoningEffort ?? '' })
+      store.patch({ provider: result.value.provider, model: result.value.model, effort: result.value.reasoningEffort ?? '', lookup: result.value.lookupEnabled, sync: result.value.syncEnabled })
       void refreshList(store, parentSessionId)
       void refreshDirectory(store)
       return true

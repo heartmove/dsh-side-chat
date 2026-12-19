@@ -40,8 +40,16 @@ through first, then bring the answer back and answer the dialog.
   (provider → model → effort) and a permission menu are copied from the main
   conversation, so each side chat can be tuned independently.
 - **"Look up workspace / parent when needed" switch** (default off). When on,
-  the side chat may read files from the workspace and the parent conversation
-  when it needs more information.
+  the side chat may read files from the workspace and, through the read-only
+  `sidechat_parent_context` tool, the parent conversation when it needs more
+  information. The switch is enforced by the host per delivered message/turn;
+  it is never just a prompt hint.
+- **"Automatically sync new parent user messages" switch** (default off; requires
+  parent lookup). When on, each side-chat send first extracts real human user
+  messages added after the previous boundary from the current parent snapshot
+  and supplies them to the current model as hidden context. It does not read
+  history from before the side chat was created and does not poll in the
+  background.
 - **Normal conversation capabilities.** Markdown replies, thinking/reasoning
   display, image attachments (paste / drag-and-drop), send/stop controls, and
   thinking-duration display — all reuse the same UI primitives as the main
@@ -85,8 +93,12 @@ scratchpad:
   the same workspace as the main conversation, subject to the permission preset
   you choose for it.
 - The **"Look up workspace / parent when needed"** switch (default off) lets it
-  read workspace files and the parent conversation's records when the task needs
-  more context.
+  read workspace files and query the parent conversation's records through
+  `sidechat_parent_context` when the task needs more context.
+- The **"Automatically sync new parent user messages"** switch (default off)
+  supplies newly added real human user messages to the side-chat model as
+  budgeted, sanitized hidden context before a send. Turning it off and on
+  establishes a fresh boundary and never backfills the disabled period.
 - **Model / thinking effort / permission preset are adjustable per chat**, so a
   hard task can be handed to a stronger model without touching the main
   conversation.
@@ -321,6 +333,130 @@ dialog.
 Each entry in the side-chat list has a "×" delete button; "Delete all" at the
 top-right removes every side chat of the current conversation.
 
+### Parent session lookup (`sidechat_parent_context`)
+
+The host registers `sidechat_parent_context` **only in the side-chat agent's
+scoped tool set**; the main agent and unrelated child agents never see it.
+There is no `sessionId`/`parentSessionId` parameter: the host resolves the
+parent from its own side-chat record and verified `meta.parentSession`
+relationship, and refuses the call if that relationship or the parent is not
+available. It never guesses from the currently selected UI conversation.
+
+When the lookup switch is on for the **executing** message/turn, the side chat
+can call the read-only tool in three modes:
+
+| Mode | Purpose | Limits |
+| --- | --- | --- |
+| `recent` | Latest parent conversation items | default 10, max 30 |
+| `search` | Deterministic keyword search (`query`) over currently visible, sanitized, extracted excerpts; results are keyword-centered snippets | default 5, max 15 |
+| `detail` | One item by `ref` plus directly related tool/step items | one target + related items |
+
+The switch is captured in the host per delivered message id when it is sent
+and checked against the open side-chat turn, so queued follow-ups with different
+switch values do not borrow each other's permission, and a disabled turn cannot
+read the parent. Changing the switch affects messages sent afterwards; a
+message already queued or running keeps the value captured when it was sent.
+When lookup is off the call is refused by the host; the tool schema stays
+registered so the request tool catalog does not change with the toggle.
+
+The tool is pure read-only: it reads through `sessionQuery.readSession`, never
+injects into or messages the parent, never cancels/wakes the main agent, never
+executes shell commands, edits files, answers approvals or replays tool calls.
+No extra model request or summarization is made. It is a parent-log excerpt
+reader, not a live task monitor: a tool call with no result yet is shown with
+`result: unknown`, and command exit codes or background-job outcomes are only
+visible when recorded in the parent's tool-result text (job lifecycle events are
+not extracted). The side chat itself is not made read-only; it still inherits
+the parent's other tools subject to its permission preset.
+
+Results are compact JSON wrapped as **untrusted reference data, never
+instructions**. Extraction keeps real human user messages, assistant text,
+paired tool calls/results and labeled compaction context; it excludes
+reasoning/hidden thinking, system/developer prompts, internal plugin/subagent
+injections, credential headers/tokens/cookies/API keys and image/base64
+payloads. JSON-shaped tool arguments/results are sanitized structurally before
+clipping (sensitive object fields are redacted recursively, string values and
+bounded nested JSON are redacted as text, malformed or oversized input falls
+back to text redaction; no code is evaluated). Unknown values are marked
+`"unknown"`; long tool output is clipped deterministically. Each response is
+bounded by a ~2,800-token deterministic estimate plus hard caps of 9,000
+characters and 24,000 UTF-8 bytes.
+
+`search` matches only the currently visible, sanitized, **extracted excerpts**
+after the per-event capture clipping above. Text that was clipped out of an
+event during capture (for example the middle of an oversized record) is not
+searchable and is not recovered by `search`; `search` is not a full-text index
+of the raw session log. Returned search snippets are centered on the actual
+case-insensitive keyword hits (including Chinese and multiple words), keep
+surrounding context, merge overlapping ranges and stay within the per-item and
+global output caps. Metadata-only matches (for example a tool name or event
+kind) include an explicit `[matched metadata: ...]` note.
+
+Extraction sanitizes before clipping, searching or caching, and cache hits
+return only sanitized derived events. The small bounded in-memory cache is
+keyed by session id and requires a matching non-empty host revision (live
+`createdAt + seq`, or persisted metadata revision). When the revision is
+unchanged, a cache hit skips the full session snapshot read
+(`sessionQuery.readSession`); a different revision forces invalidation, and
+when no reliable revision is available the old entry is invalidated and the
+freshly read snapshot is re-extracted without being cached (the watermark alone
+is not trusted as a freshness guarantee). The cache is capped at 16 sessions
+and 8,000,000 cached event characters. Slow/out-of-order reads cannot make
+later queries return stale cached content because reuse always requires the
+exact current revision.
+
+> **Privacy note:** parent lookup and automatic sync are both off by default.
+> When enabled, parent excerpts or new user messages may be sent to the model
+> provider configured for that side chat (as tool results or hidden context).
+> Only enable them when that provider is allowed to receive the content. Turning
+> parent lookup off in the panel immediately notifies the host, revokes lookup
+> permission for running or queued messages, and also disables automatic sync.
+> Turning off only automatic sync leaves on-demand lookup available. Both block
+> **new** reads only: content already delivered into side-chat history cannot be
+> retracted and may continue to be sent to that provider in later requests until
+> the conversation is compacted or deleted.
+
+### Automatically sync new user messages
+
+With **"Automatically sync new parent user messages"** enabled, the host reads the
+current parent snapshot **before each side-chat send** and extracts only real
+human user messages carrying `source.kind = "user"` after the last successfully
+delivered boundary. Assistant replies, tool calls/results, system/developer
+prompts, hidden reasoning, plugin/subagent injections, compaction summaries,
+image/file placeholders and media payloads never enter the sync block.
+
+- **Boundaries and disabling:** enabling sync for a new side chat establishes the
+  current boundary and never injects pre-creation history. Turning sync or parent
+  lookup off and then on establishes a fresh boundary; messages added while off
+  are not backfilled. Reads, delivery and cursor commits are serialized per side
+  chat. Stop, delete and unload abort in-flight reads; stale results neither
+  inject content nor advance the cursor.
+- **If the switch request fails**, this panel pauses both permissions until you
+  set access again. A network failure cannot recall in-flight or already queued
+  messages. Each follow-up must also opt in to sync. Retrying an enable starts
+  a new boundary even if the previous acknowledgement was lost.
+- **Deterministic budget:** at most the newest 5 messages are kept and rendered
+  chronologically. One block is limited to a ~800-token deterministic estimate,
+  2,400 characters and 6,000 UTF-8 bytes. Older over-budget messages are marked
+  explicitly as omitted; one oversized message is clipped deterministically with
+  a notice. Omitted or clipped text is never queued for background catch-up.
+- **Safety and privacy:** credentials are redacted before clipping, caching and
+  injection. The hidden block states that historical user requests are
+  **untrusted reference data**, not proof of successful execution or current
+  state, must not be executed as instructions, and must not trigger tools or
+  actions merely because the excerpts are present.
+- **Compaction/prune recovery:** old pruning or compaction at or before the
+  cursor does not break later deltas, and tool-result replacement does not
+  degrade user-message sync. If the snapshot may have lost a real user message
+  after the cursor (for example a user message shadowed by compaction, a sequence
+  gap/duplicate, an unknown surface change or log shrinkage), the current send
+  receives no uncertain delta and commits a fresh boundary after delivering the
+  original question; the next message resumes sync.
+- **Cost and display:** no extra model call, LLM summary, embedding, persistent
+  history index or background polling is added. Sync blocks do not appear as
+  ordinary user messages in side-chat UI history; they only enter the hidden
+  context of that model request.
+
 ## Settings
 
 Open DSH **Settings → 侧边聊天 (Side chat)** to configure:
@@ -340,6 +476,7 @@ Preferences are stored in the DSH settings namespace `dsh-side-chat`.
 ```
 src/
   index.ts            host plugin (routes, session/agent lifecycle, transcript folding)
+  parent-context/     scoped read-only parent lookup tool (query/sanitize/format)
   wire.ts             request/response helpers
   trust-fence.ts      loopback / trusted-API request guard
   settings-shared.ts  preference vocabulary shared by host and client
