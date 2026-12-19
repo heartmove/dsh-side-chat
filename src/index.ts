@@ -36,6 +36,12 @@ import type {
   SideSession,
   SideSessionEvent,
 } from './context-types.ts'
+import {
+  activeTurnUserMessageIds,
+  createParentContextTool,
+  PARENT_CONTEXT_TOOL_NAME,
+  ParentEventCache,
+} from './parent-context/index.ts'
 import { SUBCHAT_PREFS_DEFAULTS, type SubchatPrefs } from './settings-shared.ts'
 import { DEFAULT_TRUST_PROTOCOL, isTrustedApiRequest, type ApiTrustProtocol } from './trust-fence.ts'
 import { optionalBoolean, readJsonBody, requireString, SidechatError, writeError, writeJson, writeOk } from './wire.ts'
@@ -125,6 +131,13 @@ interface SidechatRecord {
    * followup sent mid-turn can never be archived out from under itself.
    */
   pendingTurns: number
+  /**
+   * Lookup permission recorded per delivered user-message id. The executing
+   * tool call resolves the open turn's claimed message id from the side-chat
+   * log, so queued messages with different switch values never borrow each
+   * other's permission. Cleared once the agent becomes idle again.
+   */
+  messagePermissions: Map<string, boolean>
 }
 
 /** Durable record list file (cleanup is a later feature; the list is the record). */
@@ -172,8 +185,8 @@ type TranscriptBlock = { type: 'text'; text: string } | { type: 'image'; ref: Si
 
 /** The lookup guidance appended as an extra text block (hidden from the UI). */
 const GUIDANCE_MARKER = '[sidechat-guidance]'
-const LOOKUP_GUIDANCE = `${GUIDANCE_MARKER}[需要时，请读取工作区文件或查阅发起此问题的父会话记录来补充信息；若已尽力仍不足，请说明限制。]`
-const NO_LOOKUP_GUIDANCE = `${GUIDANCE_MARKER}[请仅基于上述内容直接回答，不要主动查阅工作区文件或父会话记录。]`
+const LOOKUP_GUIDANCE = `${GUIDANCE_MARKER}[需要时，请读取工作区文件或调用 ${PARENT_CONTEXT_TOOL_NAME} 工具查阅发起此问题的父会话记录来补充信息（只读、按需）；若已尽力仍不足，请说明限制。]`
+const NO_LOOKUP_GUIDANCE = `${GUIDANCE_MARKER}[请仅基于上述内容直接回答，不要主动查阅工作区文件或父会话记录，也不要调用 ${PARENT_CONTEXT_TOOL_NAME}。]`
 /** Legacy (pre-marker) guidance prefixes, filtered so older messages hide too. */
 const LEGACY_GUIDANCE_PREFIXES = ['[需要时，请读取工作区文件', '[请仅基于上述内容']
 
@@ -262,7 +275,12 @@ interface SubchatSettingsFace {
 }
 
 /** The API method table bound to the plugin context and the live side-chat map. */
-function buildApi(ctx: Context, sideChats: Map<string, SidechatRecord>, getSettings: () => SubchatSettingsFace | undefined) {
+function buildApi(
+  ctx: Context,
+  sideChats: Map<string, SidechatRecord>,
+  getSettings: () => SubchatSettingsFace | undefined,
+  parentEventCache: ParentEventCache,
+) {
   /** Persist the current live records (best-effort; never blocks the API). */
   const persist = (): void => {
     const records = [...sideChats.values()].map((record) => ({
@@ -483,11 +501,102 @@ function buildApi(ctx: Context, sideChats: Map<string, SidechatRecord>, getSetti
     return queueVisibility(childId, () => ctx.workspaceRegistry.archiveSession(childId)).catch(() => {})
   }
 
+  /** Record one delivered message's lookup switch, bounded while turns queue. */
+  const rememberPermission = (record: SidechatRecord, messageId: string, lookupEnabled: boolean): void => {
+    record.messagePermissions.set(messageId, lookupEnabled)
+    while (record.messagePermissions.size > 256) {
+      const oldest = record.messagePermissions.keys().next().value
+      if (oldest === undefined) break
+      record.messagePermissions.delete(oldest)
+    }
+  }
+
   /** Count one settled turn and re-archive the session when the last one ends. */
   const settleTurn = (record: SidechatRecord): void => {
     if (record.pendingTurns > 0) record.pendingTurns -= 1
     if (record.pendingTurns > 0) return
+    record.messagePermissions.clear()
     void archiveChild(record.childId)
+  }
+
+  /**
+   * Host-side authorization for the scoped parent-context tool. The tool has
+   * no session argument: only the live side-chat agent's own record fixes the
+   * parent, and the open turn's claimed user-message id fixes the lookup flag.
+   * Any mismatch, missing turn or unreadable child log fails closed.
+   */
+  const authorizeParentLookup = async (childId: string, expectedParentId: string, exec: { agent?: unknown }): Promise<string> => {
+    const agent = exec.agent as SideAgent | undefined
+    const record = sideChats.get(childId)
+    if (agent === undefined || record === undefined || record.handle.agent !== agent || record.parentSessionId !== expectedParentId) {
+      throw new Error('parent session lookup is not available for this agent')
+    }
+    if (expectedParentId === '' || expectedParentId === childId) {
+      throw new Error('parent conversation is unavailable')
+    }
+    let activeMessageIds: string[]
+    try {
+      activeMessageIds = activeTurnUserMessageIds((await ctx.sessionQuery.readSession(childId)).events)
+    } catch {
+      throw new Error('parent session lookup is not available for this turn')
+    }
+    if (activeMessageIds.length === 0) {
+      throw new Error('parent session lookup is not available for this turn')
+    }
+    if (!activeMessageIds.every((messageId) => record.messagePermissions.get(messageId) === true)) {
+      throw new Error('parent session lookup is disabled for this turn')
+    }
+    return record.parentSessionId
+  }
+
+  /**
+   * Cheap change token for a parent session without reading its event body.
+   * Live sessions expose createdAt + current seq; persisted/cold sessions use
+   * the optional sessionPersistence metadata revision (file size/time identity,
+   * no session activation). If neither is available, return undefined so the
+   * reader falls back to a full sessionQuery.readSession.
+   */
+  const parentRevisionForLookup = async (parentSessionId: string): Promise<string | undefined> => {
+    const session = ctx.agents.get(parentSessionId)?.session ?? ctx.sessions.get(parentSessionId)
+    if (session !== undefined) {
+      const seq = (session as { seq?: unknown }).seq
+      if (typeof seq === 'number' && Number.isFinite(seq)) {
+        const createdAt = (session as { header?: { createdAt?: unknown } }).header?.createdAt
+        return `live:${parentSessionId}:${typeof createdAt === 'number' ? createdAt : 'unknown'}:${seq}`
+      }
+    }
+    const persistence = ctx.get('sessionPersistence') as { stat?: (id: string) => Promise<{ revision?: unknown } | undefined> } | undefined
+    if (typeof persistence?.stat === 'function') {
+      try {
+        const observed = await persistence.stat(parentSessionId)
+        if (observed !== undefined && typeof observed.revision === 'string' && observed.revision !== '') {
+          return `cold:${parentSessionId}:${observed.revision}`
+        }
+      } catch {
+        // Fall through to the full read; a failed stat must not block lookup.
+      }
+    }
+    return undefined
+  }
+
+  /** Read the verified parent through sessionQuery only (never wake or write it). */
+  const readParentForLookup = async (parentSessionId: string): Promise<{ events: readonly SideSessionEvent[]; inheritedEventCount?: number }> => {
+    let snapshot: { session?: { id?: unknown }; events?: unknown; inheritedEventCount?: unknown }
+    try {
+      snapshot = await ctx.sessionQuery.readSession(parentSessionId) as { session?: { id?: unknown }; events?: unknown; inheritedEventCount?: unknown }
+    } catch {
+      throw new Error('parent conversation is unavailable')
+    }
+    if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.events)) {
+      throw new Error('parent conversation is unavailable')
+    }
+    if (snapshot.session !== undefined && typeof snapshot.session.id === 'string' && snapshot.session.id !== parentSessionId) {
+      throw new Error('parent conversation is unavailable')
+    }
+    return {
+      events: snapshot.events as SideSessionEvent[],
+      ...(typeof snapshot.inheritedEventCount === 'number' ? { inheritedEventCount: snapshot.inheritedEventCount } : {}),
+    }
   }
 
   /**
@@ -561,6 +670,23 @@ function buildApi(ctx: Context, sideChats: Map<string, SidechatRecord>, getSetti
         if (parentCtx !== undefined) {
           ctx.agentPresets.composeFrom(agentCtx, parentCtx)
         }
+        // Scoped ONLY to this side-chat agent: never register globally and
+        // never attach it to the parent or an unrelated child agent.
+        try {
+          const agentTools = (agentCtx as unknown as {
+            tools?: { register?: (definition: unknown, options?: unknown) => unknown }
+          }).tools
+          if (agentTools !== undefined && typeof agentTools.register === 'function') {
+            agentTools.register(createParentContextTool({
+              authorize: (exec) => authorizeParentLookup(childId, parentSessionId, exec),
+              readParent: readParentForLookup,
+              parentRevision: parentRevisionForLookup,
+              cache: parentEventCache,
+            }))
+          }
+        } catch (error) {
+          console.warn('[dsh-side-chat] parent-context tool registration failed:', error instanceof Error ? error.message : String(error))
+        }
         // Model / reasoning-effort are adjustable at runtime.
         //
         // 0.2.2+: the choice is durable on the agent (recorded after creation),
@@ -620,11 +746,14 @@ function buildApi(ctx: Context, sideChats: Map<string, SidechatRecord>, getSetti
       selection,
       createdAt: Date.now(),
       pendingTurns: 0,
+      messagePermissions: new Map(),
     }
     sideChats.set(childId, child)
     persist()
 
-    await deliver(child, userMessage(blocks))
+    const message = userMessage(blocks)
+    rememberPermission(child, message.id, lookupEnabled)
+    await deliver(child, message)
     return { childId, provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
   }
 
@@ -644,6 +773,7 @@ function buildApi(ctx: Context, sideChats: Map<string, SidechatRecord>, getSetti
       void child.whenIdle().then(() => { void archiveChild(childId) }, () => { void archiveChild(childId) })
       return { accepted: true }
     }
+    rememberPermission(record, message.id, lookupEnabled)
     await deliver(record, message)
     return { accepted: true }
   }
@@ -1083,6 +1213,7 @@ function listenerProtocolOf(ctx: Context): ApiTrustProtocol {
 /** Host plugin body: register the /sidechat JSON API routes. */
 export function apply(ctx: Context): void {
   const sideChats = new Map<string, SidechatRecord>()
+  const parentEventCache = new ParentEventCache(16)
   let settingsFace: SubchatSettingsFace | undefined
 
   // Settings namespaces are Loader entry ids, including user-renamed rows: the
@@ -1107,7 +1238,7 @@ export function apply(ctx: Context): void {
     sctx.effect(() => () => { settingsFace = undefined })
   })
 
-  const api = buildApi(ctx, sideChats, () => settingsFace)
+  const api = buildApi(ctx, sideChats, () => settingsFace, parentEventCache)
 
   // Tear every live side chat down with the plugin fiber, and put back the
   // archive of any chat that was mid-turn (a live turn is lifted from the
@@ -1116,6 +1247,7 @@ export function apply(ctx: Context): void {
     return () => {
       const records = [...sideChats.values()]
       sideChats.clear()
+      parentEventCache.clear()
       void (async () => {
         for (const record of records) {
           try {

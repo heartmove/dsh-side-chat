@@ -685,7 +685,7 @@ function SelectionMenu(props: { store: SidechatStore; t: (key: SidechatLocaleKey
       void api.start({
         parentSessionId,
         content,
-        lookupEnabled: prefs.lookupDefault,
+        lookupEnabled: panel.lookup,
         ...(snap.provider !== '' ? { provider: snap.provider } : {}),
         ...(snap.model !== '' ? { model: snap.model } : {}),
         ...(snap.effort !== '' ? { reasoningEffort: snap.effort } : {}),
@@ -735,7 +735,7 @@ function SelectionMenu(props: { store: SidechatStore; t: (key: SidechatLocaleKey
         ...(prefs.defaultPrompt.trim() !== '' ? [{ type: 'text' as const, text: prefs.defaultPrompt.trim() }] : []),
       ]
       setItemRunning(props.store, active, true)
-      void api.followup({ childId: active, content, lookupEnabled: prefs.lookupDefault }).then((result) => {
+      void api.followup({ childId: active, content, lookupEnabled: props.store.getSnapshot().panel.lookup }).then((result) => {
         if (!result.ok) props.store.patch({ error: result.error.message })
         void refreshList(props.store, parentSessionId)
         void refreshHistory(props.store, active)

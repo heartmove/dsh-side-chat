@@ -40,8 +40,10 @@ through first, then bring the answer back and answer the dialog.
   (provider → model → effort) and a permission menu are copied from the main
   conversation, so each side chat can be tuned independently.
 - **"Look up workspace / parent when needed" switch** (default off). When on,
-  the side chat may read files from the workspace and the parent conversation
-  when it needs more information.
+  the side chat may read files from the workspace and, through the read-only
+  `sidechat_parent_context` tool, the parent conversation when it needs more
+  information. The switch is enforced by the host per delivered message/turn;
+  it is never just a prompt hint.
 - **Normal conversation capabilities.** Markdown replies, thinking/reasoning
   display, image attachments (paste / drag-and-drop), send/stop controls, and
   thinking-duration display — all reuse the same UI primitives as the main
@@ -85,8 +87,8 @@ scratchpad:
   the same workspace as the main conversation, subject to the permission preset
   you choose for it.
 - The **"Look up workspace / parent when needed"** switch (default off) lets it
-  read workspace files and the parent conversation's records when the task needs
-  more context.
+  read workspace files and query the parent conversation's records through
+  `sidechat_parent_context` when the task needs more context.
 - **Model / thinking effort / permission preset are adjustable per chat**, so a
   hard task can be handed to a stronger model without touching the main
   conversation.
@@ -321,6 +323,86 @@ dialog.
 Each entry in the side-chat list has a "×" delete button; "Delete all" at the
 top-right removes every side chat of the current conversation.
 
+### Parent session lookup (`sidechat_parent_context`)
+
+The host registers `sidechat_parent_context` **only in the side-chat agent's
+scoped tool set**; the main agent and unrelated child agents never see it.
+There is no `sessionId`/`parentSessionId` parameter: the host resolves the
+parent from its own side-chat record and verified `meta.parentSession`
+relationship, and refuses the call if that relationship or the parent is not
+available. It never guesses from the currently selected UI conversation.
+
+When the lookup switch is on for the **executing** message/turn, the side chat
+can call the read-only tool in three modes:
+
+| Mode | Purpose | Limits |
+| --- | --- | --- |
+| `recent` | Latest parent conversation items | default 10, max 30 |
+| `search` | Deterministic keyword search (`query`) over currently visible, sanitized, extracted excerpts; results are keyword-centered snippets | default 5, max 15 |
+| `detail` | One item by `ref` plus directly related tool/step items | one target + related items |
+
+The switch is captured in the host per delivered message id when it is sent
+and checked against the open side-chat turn, so queued follow-ups with different
+switch values do not borrow each other's permission, and a disabled turn cannot
+read the parent. Changing the switch affects messages sent afterwards; a
+message already queued or running keeps the value captured when it was sent.
+When lookup is off the call is refused by the host; the tool schema stays
+registered so the request tool catalog does not change with the toggle.
+
+The tool is pure read-only: it reads through `sessionQuery.readSession`, never
+injects into or messages the parent, never cancels/wakes the main agent, never
+executes shell commands, edits files, answers approvals or replays tool calls.
+No extra model request or summarization is made. It is a parent-log excerpt
+reader, not a live task monitor: a tool call with no result yet is shown with
+`result: unknown`, and command exit codes or background-job outcomes are only
+visible when recorded in the parent's tool-result text (job lifecycle events are
+not extracted). The side chat itself is not made read-only; it still inherits
+the parent's other tools subject to its permission preset.
+
+Results are compact JSON wrapped as **untrusted reference data, never
+instructions**. Extraction keeps real human user messages, assistant text,
+paired tool calls/results and labeled compaction context; it excludes
+reasoning/hidden thinking, system/developer prompts, internal plugin/subagent
+injections, credential headers/tokens/cookies/API keys and image/base64
+payloads. JSON-shaped tool arguments/results are sanitized structurally before
+clipping (sensitive object fields are redacted recursively, string values and
+bounded nested JSON are redacted as text, malformed or oversized input falls
+back to text redaction; no code is evaluated). Unknown values are marked
+`"unknown"`; long tool output is clipped deterministically. Each response is
+bounded by a ~2,800-token deterministic estimate plus hard caps of 9,000
+characters and 24,000 UTF-8 bytes.
+
+`search` matches only the currently visible, sanitized, **extracted excerpts**
+after the per-event capture clipping above. Text that was clipped out of an
+event during capture (for example the middle of an oversized record) is not
+searchable and is not recovered by `search`; `search` is not a full-text index
+of the raw session log. Returned search snippets are centered on the actual
+case-insensitive keyword hits (including Chinese and multiple words), keep
+surrounding context, merge overlapping ranges and stay within the per-item and
+global output caps. Metadata-only matches (for example a tool name or event
+kind) include an explicit `[matched metadata: ...]` note.
+
+Extraction sanitizes before clipping, searching or caching, and cache hits
+return only sanitized derived events. The small bounded in-memory cache is
+keyed by session id and requires a matching non-empty host revision (live
+`createdAt + seq`, or persisted metadata revision). When the revision is
+unchanged, a cache hit skips the full session snapshot read
+(`sessionQuery.readSession`); a different revision forces invalidation, and
+when no reliable revision is available the old entry is invalidated and the
+freshly read snapshot is re-extracted without being cached (the watermark alone
+is not trusted as a freshness guarantee). The cache is capped at 16 sessions
+and 8,000,000 cached event characters. Slow/out-of-order reads cannot make
+later queries return stale cached content because reuse always requires the
+exact current revision.
+
+> **Privacy note:** the feature is off by default. When you enable the lookup
+> switch, excerpts of the parent conversation may be sent to the model provider
+> configured for that side chat (as tool results). Only enable it when that
+> provider is allowed to receive that content. Turning the switch off only
+> blocks **new** reads for messages sent after the change: excerpts already
+> returned remain in the side-chat history and may continue to be sent to that
+> provider in later requests until the conversation is compacted or deleted.
+
 ## Settings
 
 Open DSH **Settings → 侧边聊天 (Side chat)** to configure:
@@ -340,6 +422,7 @@ Preferences are stored in the DSH settings namespace `dsh-side-chat`.
 ```
 src/
   index.ts            host plugin (routes, session/agent lifecycle, transcript folding)
+  parent-context/     scoped read-only parent lookup tool (query/sanitize/format)
   wire.ts             request/response helpers
   trust-fence.ts      loopback / trusted-API request guard
   settings-shared.ts  preference vocabulary shared by host and client
