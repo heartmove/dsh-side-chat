@@ -45,7 +45,7 @@ import css from './client.module.css'
 import './layout.css'
 
 /** Services required before mounting. */
-export const inject = ['sessions', 'locale', 'slots', 'conversation', 'uiSession']
+export const inject = ['sessions', 'locale', 'slots', 'conversation', 'uiSession', 'uiSession.sessionStatus']
 
 /** A text selection the floating menu anchors to. */
 interface SelectionAnchor {

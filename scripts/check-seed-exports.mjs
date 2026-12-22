@@ -26,8 +26,10 @@ import { readFileSync, readdirSync, existsSync, realpathSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
+const requireFromRepo = createRequire(import.meta.url)
 
 /** Bundle files the client build emits, relative to the repo root. */
 const BUNDLES = ['lib/client.js', 'lib/client-registry.js']
@@ -102,7 +104,44 @@ function findShell() {
       return found.sort().at(-1)
     }
   }
+  const localFrontendAssets = join(REPO_ROOT, 'node_modules', '@deepseek-ai', 'dsh-web-frontend', 'dist', 'assets')
+  if (existsSync(localFrontendAssets)) {
+    const found = readdirSync(localFrontendAssets)
+      .filter((name) => /^index-.*\.js$/.test(name))
+      .map((name) => join(localFrontendAssets, name))
+    if (found.length > 0) return found.sort().at(-1)
+  }
   return null
+}
+
+/**
+ * In DSH 0.3.0+, platform UI packages like `@deepseek-ai/dsh-client-ui-primitives`
+ * and `@deepseek-ai/dsh-client-ui-slots` are shipped as immediately-loaded client
+ * bundles (`lib/client.js`) instead of being inlined into the web shell's frozen
+ * namespace table. Extract their CJS export names as a fallback check.
+ */
+function clientBundleExports(spec) {
+  try {
+    const pkgName = spec.endsWith('/client') ? spec.slice(0, -'/client'.length) : spec
+    const pkgJsonPath = requireFromRepo.resolve(`${pkgName}/package.json`)
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
+    const clientEntry =
+      (typeof pkg.exports?.['./client'] === 'string'
+        ? pkg.exports['./client']
+        : pkg.exports?.['./client']?.default ?? pkg.exports?.['./client']?.import ?? pkg.exports?.['./client']?.require) ??
+      './lib/client.js'
+    const clientPath = join(dirname(pkgJsonPath), clientEntry)
+    if (!existsSync(clientPath)) return null
+    const src = readFileSync(clientPath, 'utf8')
+    const names = new Set()
+    for (const m of src.matchAll(/\bexports\.([A-Za-z_$][\w$]*)\s*=/g)) names.add(m[1])
+    for (const m of src.matchAll(/Object\.defineProperty\(\s*exports\s*,\s*["']([A-Za-z_$][\w$]*)["']/g)) {
+      names.add(m[1])
+    }
+    return names.size > 0 ? { names, source: basename(clientPath) } : null
+  } catch {
+    return null
+  }
 }
 
 /** Export names of every frozen namespace object in the shell, keyed by binding. */
@@ -186,10 +225,17 @@ for (const relative of BUNDLES) {
   }
   const usages = bundleUsage(readFileSync(path, 'utf8'))
   for (const [spec, members] of usages) {
-    const available = seed.get(spec)
+    let available = seed.get(spec)
+    let sourceLabel = `the shell's ${basename(shell)}`
     if (available === undefined) {
-      // Not a seed word in this shell: either inlined at build time or truly
-      // absent. Report rather than guess.
+      const fallback = clientBundleExports(spec)
+      if (fallback !== null) {
+        available = fallback.names
+        sourceLabel = `${spec} (${fallback.source})`
+      }
+    }
+    if (available === undefined) {
+      // Not a seed word in this shell and no installed client bundle found.
       console.warn(`check-seed-exports: WARN ${relative} requires "${spec}", which is not in the frozen table`)
       continue
     }
@@ -198,10 +244,10 @@ for (const relative of BUNDLES) {
     if (missing.length > 0) {
       failures += 1
       console.error(
-        `check-seed-exports: FAIL ${relative} uses ${missing.map((m) => `"${spec}".${m}`).join(', ')} — not exported by the shell's ${basename(shell)}`,
+        `check-seed-exports: FAIL ${relative} uses ${missing.map((m) => `"${spec}".${m}`).join(', ')} — not exported by ${sourceLabel}`,
       )
       console.error(
-        `  The build compiled against the linked DSH checkout, but the browser resolves "${spec}" from the shell. Pick an export the target DSH still ships, or drop the dependency.`,
+        `  The build compiled against the linked DSH checkout, but the browser resolves "${spec}" at runtime. Pick an export the target DSH still ships, or drop the dependency.`,
       )
     }
   }

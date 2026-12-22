@@ -12,7 +12,7 @@
 
 ## DSH 兼容性（硬性规则，务必遵守）
 
-**支持的窗口是开区间 `>=0.2.1-rc.1`：`0.2.1-rc.1` 以及之后的所有 DSH 版本
+**支持的窗口是开区间 `>=0.3.0-rc.1`：`0.3.0-rc.1` 以及之后的所有 DSH 版本
 （含预发布版本）都必须能装、能用；不设上界。**
 
 判定来源：DSH 在安装/激活 bundle 时，用 `dsh-app-boot` 的
@@ -36,18 +36,13 @@
 3. **floor 只在破坏性变更时上移。** floor 表示「当前代码已知能正常工作的最低 DSH 版本」。
    平时不动；只有当 DSH 的破坏性变更**迫使本插件改代码并重新发布**时，才把 floor 抬到
    该破坏性变更所在的最低版本——既然改了代码、要重新发布，就不要留着旧下限假装还支持
-   （用户 2026-09-29 明确要求）。**当前 floor = `0.2.1-rc.1`**：0.5.0 抬到这里，因为
-   DSH 0.2.1-rc.1 改写了本插件镜像的 `/api` 信任栅栏（接受监听绑定 IP 字面量、按监听协议
-   归一化默认端口、`trustedHosts` 改由 `webStartup` 提供），迫使本插件改代码并重新发布。
-   `0.1.7` 及更早、以及 `0.2.0-rc.1`／`0.2.0-rc.2` 都不再承诺支持，不要因为「代码看起来
-   还能跑」就把 floor 降回去。**0.2.2-alpha.3 没有抬 floor**：它把模型选择改成持久的
-   `agent.model.select()`（`installModelSelection` 只剩一个参数、只负责切换提示），
-   属于可做能力探测的加法式改造，两条线都能正确工作，因此只改代码、不抬下限。
+   （用户 2026-09-29 明确要求）。**当前 floor = `0.3.0-rc.1`**：0.6.0 抬到这里，因为
+   DSH 0.3.0 升级到 React 19 / Cordis 4.2 / Node 24，并将 `uiSession.sessionStatus`
+   拆分为独立客户端子服务，迫使本插件调整依赖与客户端注入。`0.2.x` 及更早版本不再承诺
+   支持。
 4. `devDependencies` 与 `pnpm-lock.yaml` 固定在**当前最新**的 DSH 版本线（写作时
-   `0.2.2-alpha.3`，`cordis` 对齐运行时 `4.0.6-alpha.2`、`schemastery`
-   `3.18.6-alpha.2`），typecheck、测试、构建都对着它跑；floor 只体现在 peer 声明与跨版本
-   验证里。现在 floor（`0.2.1-rc.1`）低于版本线，**每次升版本线都要按下面的「floor 复验」
-   跑两条线**（0.5.1 已按此跑过，见「当前状态」）。
+   `0.3.0-rc.4`，`cordis` 对齐运行时 `~4.2.1`、`schemastery` `~3.20.1`），typecheck、
+   测试、构建都对着它跑；floor 只体现在 peer 声明与跨版本验证里。
 5. 升 DSH 版本线时，把新版本逐个加进 `pnpm-workspace.yaml` 的
    `minimumReleaseAgeExclude`。pnpm 11 默认 `minimumReleaseAge=1440`（1 天），刚发布的
    版本不在白名单里会报 `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION`；**CI 的

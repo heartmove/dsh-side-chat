@@ -45,8 +45,11 @@ const CLIENT_EXTERNALS = [
   'react-dom',
   'react-dom/client',
   'cordis',
+  '@deepseek-ai/cordis',
   '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-slots/client',
   '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-primitives/client',
 ]
 
 /** Wire/type layers a client bundle may inline (0.1.2 removed host-apiproxy). */

@@ -62,9 +62,20 @@ export interface SidechatPermissions {
   current: string
 }
 
+/** Resolve the /sidechat/api URL for web (same-origin) and Electron desktop (file://). */
+function resolveApiUrl(method: string): string {
+  const path = `/sidechat/api/${method}`
+  if (typeof window !== 'undefined' && window.location?.protocol === 'file:') {
+    const transport = (globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }).__DSH_TRANSPORT__
+    const base = typeof transport?.streamBaseUrl === 'string' ? transport.streamBaseUrl.trim() : ''
+    if (base !== '') return `${base.replace(/\/+$/, '')}${path}`
+  }
+  return path
+}
+
 /** Call one /sidechat/api method. */
 async function call<T>(method: string, payload: Record<string, unknown>): Promise<SidechatResult<T>> {
-  const res = await fetch(`/sidechat/api/${method}`, {
+  const res = await fetch(resolveApiUrl(method), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
