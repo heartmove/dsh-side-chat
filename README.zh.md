@@ -1,6 +1,6 @@
 # dsh-side-chat — 侧边聊天（Side chat）
 
-当前适配 DSH **0.2.1-rc.1 及之后的版本**（已在 **0.2.2-alpha.3** 与下限 **0.2.1-rc.1** 上验证），详见[兼容性变更](CHANGELOG.md)。
+当前适配 DSH **0.3.0-rc.1 及之后的版本**（已在 **0.3.0-rc.4** 上验证），详见[兼容性变更](CHANGELOG.md)。
 
 一个 [DSH](https://www.deepseek.com) 网页插件，**Codex 式侧边聊天的强化版本**：
 在右侧面板提供按主会话隔离的独立聊天，具备 Codex 式的智能体能力——继承主会话的
@@ -69,13 +69,13 @@ Codex 式能力之上，额外支持针对当前**问题弹框**的侧边聊天�
 
 ## 环境要求
 
-- [Node.js](https://nodejs.org) ≥ 20
+- [Node.js](https://nodejs.org) `^24.22.3 || >=26.13.1`
 - [pnpm](https://pnpm.io)
-- DSH `0.2.1-rc.1` 或更新版本。依赖声明是开区间 `>=0.2.1-rc.1`：DSH 以
+- DSH `0.3.0-rc.1` 或更新版本。依赖声明是开区间 `>=0.3.0-rc.1`：DSH 以
   `includePrerelease` 校验 peer 范围，因此该预发布版本与之后的所有版本都在范围内
-  （caret 或精确锁定会把新版本挡在门外，见 [AGENTS.md](./AGENTS.md)）。0.5.0 把下限
-  移到 `0.2.1-rc.1`：该版本改变了本插件镜像的 `/api` 信任栅栏（监听绑定字面量、
-  按协议归一化端口、`trustedHosts` 改由 `webStartup` 提供）。
+  （caret 或精确锁定会把新版本挡在门外，见 [AGENTS.md](./AGENTS.md)）。0.6.0 把下限
+  移到 `0.3.0-rc.1`：DSH 0.3.0 升级到 React 19、Cordis 4.2、Node 24，并将
+  `uiSession.sessionStatus` 拆分为独立客户端子服务。
 - `pnpm build` 最后会跑 `check-seed-exports`：把客户端 bundle 对冻结模块表的
   引用与一份真实 DSH 安装做比对。若 `dsh` 不在 `PATH` 上而探测不到安装目录，
   可设 `DSH_INSTALL`（或传 `--shell`）；找不到目标时会跳过而不是失败。
@@ -109,14 +109,14 @@ pnpm build
 [GitHub Actions](.github/workflows) 覆盖两条流水线：
 
 - **[`ci.yml`](.github/workflows/ci.yml)**：每次 push 到 `main` 及 pull request 时触发——
-  安装依赖、类型检查、构建、运行测试脚本，并在 Node 20 / 22 下打包 tarball（作为 artifact 上传）。
+  安装依赖、类型检查、构建、运行测试脚本，并在 Node 24 下打包 tarball（作为 artifact 上传）。
 - **[`publish.yml`](.github/workflows/publish.yml)**：推送 `v*` 标签时触发——构建并把包发布到
   **npm**，即 [`dsh-side-chat-plus`](https://www.npmjs.com/package/dsh-side-chat-plus)，
   用仓库的 `NPM_TOKEN` secret 鉴权。
 
 包名为 `dsh-side-chat-plus`（npm 上的裸名 `dsh-side-chat` 属于另一维护者，因此发布以 `-plus` 命名）。
 
-> **registry 依赖说明。** 本地和 CI 使用精确的 DSH `0.2.2-alpha.3` 开发依赖和同一份锁文件，无需本地 harness checkout 或 CI 专用 overrides。
+> **registry 依赖说明。** 本地和 CI 使用精确的 DSH `0.3.0-rc.4` 开发依赖和同一份锁文件，无需本地 harness checkout 或 CI 专用 overrides。
 
 ## 部署
 

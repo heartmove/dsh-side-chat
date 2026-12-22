@@ -1,6 +1,6 @@
 # dsh-side-chat — 侧边聊天 (Side chat)
 
-Targets DSH **0.2.1-rc.1 and newer** (verified against **0.2.2-alpha.3** and the floor **0.2.1-rc.1**). See [compatibility changes](CHANGELOG.md).
+Targets DSH **0.3.0-rc.1 and newer** (verified against **0.3.0-rc.4**). See [compatibility changes](CHANGELOG.md).
 
 An **enhanced version of a Codex-style side chat** for
 [DSH](https://www.deepseek.com): a dedicated, agentic chat in a right-side
@@ -104,15 +104,15 @@ and you never have to answer before you're ready.
 
 ## Requirements
 
-- [Node.js](https://nodejs.org) ≥ 20
+- [Node.js](https://nodejs.org) `^24.22.3 || >=26.13.1`
 - [pnpm](https://pnpm.io)
-- DSH `0.2.1-rc.1` or newer. The declared window is the open range
-  `>=0.2.1-rc.1`: DSH validates peer ranges with `includePrerelease`, so that
+- DSH `0.3.0-rc.1` or newer. The declared window is the open range
+  `>=0.3.0-rc.1`: DSH validates peer ranges with `includePrerelease`, so that
   prerelease and every later version are inside it (a caret or an exact pin
   locks newer runtimes out — see [AGENTS.md](./AGENTS.md)). The floor moved to
-  `0.2.1-rc.1` with 0.5.0 because that release changed the `/api` trust fence
-  this plugin mirrors (listener bind literals, protocol-normalized ports, and
-  `trustedHosts` resolved from `webStartup`).
+  `0.3.0-rc.1` with 0.6.0 because DSH 0.3.0 upgraded to React 19, Cordis 4.2,
+  and Node 24, and split `uiSession.sessionStatus` into a dedicated client
+  sub-service.
 - `pnpm build` ends with `check-seed-exports`, which compares the client
   bundle's frozen-module-table imports against a real DSH install. Set
   `DSH_INSTALL` (or pass `--shell`) when the install is not discoverable via
@@ -152,7 +152,7 @@ declarations, then bundles the host (`lib/index.js`) and client
 
 - **[`ci.yml`](.github/workflows/ci.yml)** runs on every push to `main` and on
   pull requests: it installs dependencies, typechecks, builds, runs the test
-  script, and packs the tarball (uploaded as an artifact) for Node 20 and 22.
+  script, and packs the tarball (uploaded as an artifact) on Node 24.
 - **[`publish.yml`](.github/workflows/publish.yml)** fires when a `v*` tag is
   pushed: it builds and publishes the package to **npm** as
   [`dsh-side-chat-plus`](https://www.npmjs.com/package/dsh-side-chat-plus),
@@ -162,7 +162,7 @@ The package name is `dsh-side-chat-plus` (the plain `dsh-side-chat` name on npm
 belongs to a different maintainer, so the release is published under the
 `-plus` name).
 
-> **Registry dependencies.** Local and CI builds use exact DSH `0.2.2-alpha.3` development dependencies and the checked-in lockfile. No local harness checkout or CI-only overrides are required.
+> **Registry dependencies.** Local and CI builds use exact DSH `0.3.0-rc.4` development dependencies and the checked-in lockfile. No local harness checkout or CI-only overrides are required.
 
 ## Deploy
 

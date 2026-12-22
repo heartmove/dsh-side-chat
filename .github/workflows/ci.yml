@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [22]
+        node-version: [24]
 
     steps:
       - name: Checkout
@@ -31,9 +31,9 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: pnpm
 
-      # The lockfile and exact dev dependencies target DSH 0.2.2-alpha.3; the
-      # declared support window is the open range >=0.2.1-rc.1 (the floor line is
-      # re-verified against 0.2.1-rc.1 for every version-line move).
+      # The lockfile and exact dev dependencies target DSH 0.3.0-rc.4; the
+      # declared support window is the open range >=0.3.0-rc.1 (the floor line is
+      # re-verified against 0.3.0-rc.1 for every version-line move).
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -58,7 +58,7 @@ jobs:
             lib/
           if-no-files-found: ignore
 
-  # The declared peer window is the open range >=0.2.1-rc.1, so the FLOOR line must
+  # The declared peer window is the open range >=0.3.0-rc.1, so the FLOOR line must
   # keep working even though devDependencies track the newest line.
   # scripts/verify-dsh-lines.mjs swaps the manifest, runs typecheck/test/build, and
   # restores it; --keep skips the restore because this job discards the checkout.
@@ -78,8 +78,8 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - name: Verify the floor line
-        run: pnpm verify:lines --lines 0.2.1-rc.1 --keep
+        run: pnpm verify:lines --lines 0.3.0-rc.1 --keep

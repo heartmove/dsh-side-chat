@@ -31,13 +31,13 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: https://registry.npmjs.org
           cache: pnpm
 
-      # The lockfile and exact dev dependencies target DSH 0.2.2-alpha.3; the
-      # declared support window is the open range >=0.2.1-rc.1 (the floor line is
-      # re-verified against 0.2.1-rc.1 for every version-line move).
+      # The lockfile and exact dev dependencies target DSH 0.3.0-rc.4; the
+      # declared support window is the open range >=0.3.0-rc.1 (the floor line is
+      # re-verified against 0.3.0-rc.1 for every version-line move).
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

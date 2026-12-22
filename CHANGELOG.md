@@ -1,3 +1,30 @@
+# 0.6.0
+
+全面适配 DSH **0.3.0-rc.4**（React 19、Cordis 4.2、Node 24 与新版客户端模块加载机制）。
+
+- **下限上移到 `>=0.3.0-rc.1`**：DSH 0.3.0 升级到 React 19（`^19.3.1`）、Cordis 4.2
+  （`~4.2.1`）、Schemastery `~3.20.1`、Node `^24.22.3 || >=26.13.1`，并将
+  `uiSession.sessionStatus` 拆分为独立客户端子服务。所有 21 个 `@deepseek-ai/dsh-*`
+  peer 与 `dsh.plugin.json` 的 `engines.dsh` 统一更新为单一开区间 `>=0.3.0-rc.1`，
+  `devDependencies` 与锁文件固定到 `0.3.0-rc.4`（新增 `dsh-session-store`、
+  `dsh-client-ui-session-status` 与 `dsh-web-frontend`）。
+- **适配 `uiSession.sessionStatus` 客户端注入**：`package.json` 的 `dsh.client.inject`
+  新增 `@deepseek-ai/dsh-client-ui-session-status`，`src/client/index.tsx` 的
+  `inject` 新增 `'uiSession.sessionStatus'`，确保主会话运行状态与待回答问题弹框在
+  0.3.0 线稳定可用。
+- **桌面端 `file://` 传输地址兜底**：`src/client/api.ts` 在 Web 端继续使用同源相对路径
+  `/sidechat/api/*`，在 Electron 桌面端（`file:` 协议）自动读取
+  `globalThis.__DSH_TRANSPORT__.streamBaseUrl` 作为基址。
+- **适配 0.3.0 客户端模块加载与 `check-seed-exports` 校验**：DSH 0.3.0 将
+  `dsh-client-ui-primitives` 与 `dsh-client-ui-slots` 改为 `immediately` 客户端模块
+  （不再内联进壳的冻结表）。`tsdown.config.ts` 的 `CLIENT_EXTERNALS` 补充
+  `@deepseek-ai/cordis` 及 `/client` 子路径；`scripts/check-seed-exports.mjs` 新增本机
+  `dsh-web-frontend` 探测与 `lib/client.js` 导出回退校验，在 0.3.0 线上继续真实拦截
+  缺失导出。
+- **供应链白名单与 CI 同步**：`pnpm-workspace.yaml` 的 `minimumReleaseAgeExclude`
+  补齐 0.3.0-rc.4 解析出的全部 `@deepseek-ai/*` 包（保留旧版本条目）；CI / Publish
+  工作流升级到 Node 24。
+
 # 0.5.2
 
 0.5.1 的代码内容不变，**发布的安装阶段修复**。
